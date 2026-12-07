@@ -9,8 +9,8 @@ from email.utils import parsedate_to_datetime
 from http.cookiejar import CookieJar
 from json import dumps
 from typing import (
+    Dict,
     List,
-    MutableMapping,
     Optional,
     Tuple,
     Union,
@@ -29,10 +29,8 @@ else:
 
 from atlassian.typehints import T_resp_json
 
-try:
-    from oauthlib.oauth1.rfc5849 import SIGNATURE_RSA_SHA512 as SIGNATURE_RSA
-except ImportError:
-    from oauthlib.oauth1 import SIGNATURE_RSA
+# Jira, Confluence and Bitbucket application links sign OAuth 1.0a requests with RSA-SHA1.
+from oauthlib.oauth1 import SIGNATURE_RSA
 
 from requests import HTTPError, Response, Session
 from requests.auth import AuthBase
@@ -52,6 +50,14 @@ log = get_default_logger(__name__)
 def _curl_quote(value: str) -> str:
     """Quote a value for a POSIX shell cURL command."""
     return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def _is_form_urlencoded(headers: Optional[dict]) -> bool:
+    """Return whether ``headers`` declare an ``application/x-www-form-urlencoded`` body."""
+    for key, value in (headers or {}).items():
+        if key.lower() == "content-type" and isinstance(value, str):
+            return value.split(";", 1)[0].strip().lower() == "application/x-www-form-urlencoded"
+    return False
 
 
 def _merge_extra_kwargs_into_params(kwargs: Optional[dict], params: Optional[dict]) -> Optional[dict]:
@@ -121,7 +127,7 @@ class AtlassianRestAPI(object):
         advanced_mode: Optional[bool] = None,
         kerberos: object = None,
         cloud: bool = False,
-        proxies: Optional[MutableMapping[str, str]] = None,
+        proxies: Optional[Dict[str, str]] = None,
         token: Optional[str] = None,
         cert: Union[str, Tuple[str, str], None] = None,
         backoff_and_retry: bool = False,
@@ -144,7 +150,9 @@ class AtlassianRestAPI(object):
         :param api_version: Version of the API to use. Defaults to "latest".
         :param verify_ssl: Turn on / off SSL verification. Defaults to True.
         :param session: Pass an existing Python requests session object. Defaults to None.
-        :param oauth: oauth. Defaults to None.
+        :param oauth: OAuth 1.0a dictionary with "access_token", "access_token_secret", "consumer_key"
+            and "key_cert" (the private key). Requests are signed with RSA-SHA1, as Atlassian
+            application links require; set "signature_method" to override. Defaults to None.
         :param oauth2: oauth2. Defaults to None.
         :param cookies: Cookies to send with the request. Defaults to None.
         :param advanced_mode: Return results in advanced mode. Defaults to None.
@@ -437,6 +445,8 @@ class AtlassianRestAPI(object):
         :return:
         """
         headers = headers or self.default_headers
+        if isinstance(data, (dict, list, tuple)) and _is_form_urlencoded(headers):
+            data = urlencode(data, doseq=True)
         payload = None if data is None else (data if isinstance(data, str) else dumps(data))
         message = "curl --show-error -X {method} -H {headers} {data} {url}".format(
             method=method,
@@ -527,13 +537,17 @@ class AtlassianRestAPI(object):
             url += urlencode((params or {}), safe=",", doseq=True)
         if flags:
             url += ("&" if params or params_already_in_url else "") + "&".join(flags or [])
+        headers = headers or self.default_headers
         json_dump = None
         if files is None:
+            if isinstance(data, (dict, list, tuple)) and _is_form_urlencoded(headers):
+                # A form Content-Type promises ``key=value&...``; JSON here would
+                # be rejected or misread by form endpoints.
+                data = urlencode(data, doseq=True)
             # Only JSON-encode structured payloads; a plain string body is sent as-is.
             data = None if data is None else (data if isinstance(data, str) else dumps(data))
             json_dump = None if json is None else dumps(json)
 
-        headers = headers or self.default_headers
         if files and any(key.lower() == "content-type" for key in headers):
             # ``requests`` builds the multipart/form-data body and its
             # Content-Type (with boundary) itself. Passing the JSON default

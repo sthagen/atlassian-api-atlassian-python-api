@@ -51,8 +51,16 @@ class TestConfluenceV2(unittest.TestCase):
         response = self.confluence_v2.get_page_by_id("123", get_body=False)
 
         # Assertions
-        mock_get.assert_called_once_with("api/v2/pages/123", params={"body-format": "none"})
+        mock_get.assert_called_once_with("api/v2/pages/123", params={})
         self.assertEqual(response, mock_response)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get")
+    def test_get_page_by_id_without_body_ignores_body_format(self, mock_get):
+        mock_get.return_value = {"id": "123", "title": "Test Page"}
+
+        self.confluence_v2.get_page_by_id("123", body_format="storage", get_body=False)
+
+        mock_get.assert_called_once_with("api/v2/pages/123", params={})
 
     @patch("atlassian.confluence.cloud.ConfluenceCloud.get")
     def test_get_page_versions(self, mock_get):
@@ -107,8 +115,18 @@ class TestConfluenceV2(unittest.TestCase):
         response = self.confluence_v2.get_pages()
 
         # Assertions
+        mock_get_paged.assert_called_once_with("api/v2/pages", params={"limit": 25, "status": "current"})
+        self.assertEqual(response, mock_pages)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud._get_paged")
+    def test_get_pages_with_get_body_true(self, mock_get_paged):
+        mock_pages = [{"id": "123", "title": "Test Page 1"}]
+        mock_get_paged.return_value = mock_pages
+
+        response = self.confluence_v2.get_pages(get_body=True)
+
         mock_get_paged.assert_called_once_with(
-            "api/v2/pages", params={"limit": 25, "status": "current", "body-format": "none"}
+            "api/v2/pages", params={"limit": 25, "status": "current", "body-format": "storage"}
         )
         self.assertEqual(response, mock_pages)
 
@@ -196,6 +214,41 @@ class TestConfluenceV2(unittest.TestCase):
         mock_get_paged.assert_called_once_with("api/v2/pages/PARENT123/direct-children", params=expected_params)
         self.assertEqual(response, mock_pages)
 
+    @patch("atlassian.confluence.cloud.ConfluenceCloud._get_paged")
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get_space_by_key")
+    def test_get_page_id(self, mock_get_space_by_key, mock_get_paged):
+        mock_get_space_by_key.return_value = {"id": "SPACE123", "key": "TEST"}
+        mock_get_paged.return_value = iter([{"id": 123, "title": "Test Page"}])
+
+        response = self.confluence_v2.get_page_id("TEST", "Test Page")
+
+        mock_get_space_by_key.assert_called_once_with("TEST")
+        self.assertEqual(mock_get_paged.call_args[0][0], "api/v2/pages")
+        self.assertEqual(response, "123")
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud._get_paged")
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get_space_by_key")
+    def test_get_page_id_for_blogpost(self, mock_get_space_by_key, mock_get_paged):
+        mock_get_space_by_key.return_value = {"id": "SPACE123", "key": "TEST"}
+        mock_get_paged.return_value = iter([{"id": 456, "title": "Release notes"}])
+
+        response = self.confluence_v2.get_page_id("TEST", "Release notes", type="blogpost")
+
+        mock_get_space_by_key.assert_called_once_with("TEST")
+        mock_get_paged.assert_called_once_with(
+            "api/v2/blogposts",
+            params={"space-id": "SPACE123", "title": "Release notes", "status": "current", "limit": 1},
+        )
+        self.assertEqual(response, "456")
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud._get_paged")
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get_space_by_key")
+    def test_get_page_id_for_blogpost_not_found(self, mock_get_space_by_key, mock_get_paged):
+        mock_get_space_by_key.return_value = {"id": "SPACE123", "key": "TEST"}
+        mock_get_paged.return_value = iter([])
+
+        self.assertIsNone(self.confluence_v2.get_page_id("TEST", "Missing", type="blogpost"))
+
     def test_get_child_pages_invalid_status(self):
         # Test invalid status
         with self.assertRaises(ValueError):
@@ -222,7 +275,7 @@ class TestConfluenceV2(unittest.TestCase):
             "spaceId": "SPACE123",
             "status": "current",
             "title": "New Page",
-            "body": {"storage": {"value": "<p>This is the content</p>"}},
+            "body": {"storage": {"value": "<p>This is the content</p>", "representation": "storage"}},
         }
         mock_post.assert_called_once_with("api/v2/pages", data=expected_data)
         self.assertEqual(response, mock_response)
@@ -247,7 +300,7 @@ class TestConfluenceV2(unittest.TestCase):
             "spaceId": "SPACE123",
             "status": "current",
             "title": "New Child Page",
-            "body": {"storage": {"value": "<p>This is a child page</p>"}},
+            "body": {"storage": {"value": "<p>This is a child page</p>", "representation": "storage"}},
             "parentId": "PARENT123",
         }
         mock_post.assert_called_once_with("api/v2/pages", data=expected_data)
@@ -388,18 +441,28 @@ class TestConfluenceV2(unittest.TestCase):
         response = self.confluence_v2.update_page(page_id="123", title="Updated Page", body="<p>Updated content</p>")
 
         # Assertions
+        mock_get_page.assert_called_once_with("123", get_body=False)
         expected_data = {
             "id": "123",
+            "status": "current",
             "title": "Updated Page",
             "version": {"number": 2, "message": "Updated via Python API"},
-            "body": {"storage": {"value": "<p>Updated content</p>"}},
+            "body": {"storage": {"value": "<p>Updated content</p>", "representation": "storage"}},
         }
         mock_put.assert_called_once_with("api/v2/pages/123", data=expected_data)
         self.assertEqual(response, mock_response)
 
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get_page_by_id")
     @patch("atlassian.confluence.cloud.ConfluenceCloud.put")
-    def test_update_page_with_explicit_version(self, mock_put):
+    def test_update_page_with_explicit_version(self, mock_put, mock_get_page):
         # Setup the mock
+        mock_get_page.return_value = {
+            "id": "123",
+            "status": "current",
+            "title": "Existing Page",
+            "version": {"number": 9},
+            "body": {"storage": {"value": "<p>Existing</p>", "representation": "storage"}},
+        }
         mock_response = {"id": "123", "title": "Updated Page", "version": {"number": 5}}
         mock_put.return_value = mock_response
 
@@ -408,11 +471,13 @@ class TestConfluenceV2(unittest.TestCase):
             page_id="123", title="Updated Page", version=4  # Explicitly set version
         )
 
-        # Assertions
+        # Assertions: the explicit version wins over the fetched one
         expected_data = {
             "id": "123",
+            "status": "current",
             "title": "Updated Page",
             "version": {"number": 5, "message": "Updated via Python API"},
+            "body": {"storage": {"value": "<p>Existing</p>", "representation": "storage"}},
         }
         mock_put.assert_called_once_with("api/v2/pages/123", data=expected_data)
         self.assertEqual(response, mock_response)
@@ -424,16 +489,62 @@ class TestConfluenceV2(unittest.TestCase):
         mock_put.return_value = mock_response
 
         # Call the method to update status
-        response = self.confluence_v2.update_page(page_id="123", status="archived", version=1)
+        response = self.confluence_v2.update_page(
+            page_id="123", title="Page", body="<p>Content</p>", status="archived", version=1
+        )
 
         # Assertions
         expected_data = {
             "id": "123",
             "status": "archived",
+            "title": "Page",
             "version": {"number": 2, "message": "Updated via Python API"},
+            "body": {"storage": {"value": "<p>Content</p>", "representation": "storage"}},
         }
         mock_put.assert_called_once_with("api/v2/pages/123", data=expected_data)
         self.assertEqual(response, mock_response)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.put")
+    def test_update_page_with_parent_id(self, mock_put):
+        mock_response = {"id": "123", "title": "Moved Page", "parentId": "456"}
+        mock_put.return_value = mock_response
+
+        response = self.confluence_v2.update_page(
+            page_id="123", title="Moved Page", body="<p>Content</p>", status="current", version=3, parent_id="456"
+        )
+
+        expected_data = {
+            "id": "123",
+            "status": "current",
+            "title": "Moved Page",
+            "version": {"number": 4, "message": "Updated via Python API"},
+            "body": {"storage": {"value": "<p>Content</p>", "representation": "storage"}},
+            "parentId": "456",
+        }
+        mock_put.assert_called_once_with("api/v2/pages/123", data=expected_data)
+        self.assertEqual(response, mock_response)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.put")
+    def test_update_page_body_representation_follows_body_format(self, mock_put):
+        mock_put.return_value = {"id": "123"}
+
+        self.confluence_v2.update_page(
+            page_id="123",
+            title="Page",
+            body='{"type": "doc"}',
+            body_format="atlas_doc_format",
+            status="current",
+            version=1,
+        )
+
+        expected_data = {
+            "id": "123",
+            "status": "current",
+            "title": "Page",
+            "version": {"number": 2, "message": "Updated via Python API"},
+            "body": {"atlas_doc_format": {"value": '{"type": "doc"}', "representation": "atlas_doc_format"}},
+        }
+        mock_put.assert_called_once_with("api/v2/pages/123", data=expected_data)
 
     def test_update_page_invalid_body_format(self):
         # Test invalid body_format
@@ -472,8 +583,8 @@ class TestConfluenceV2(unittest.TestCase):
         # Call the method with just query
         response = self.confluence_v2.search("test query")
 
-        # Assertions
-        mock_get.assert_called_once_with("api/v2/search", params={"limit": 25, "query": "test query"})
+        # Assertions: CQL search only exists on v1, and a text query becomes a CQL clause
+        mock_get.assert_called_once_with("rest/api/search", params={"limit": 25, "cql": 'text ~ "test query"'})
         self.assertEqual(response, mock_response)
 
     @patch("atlassian.confluence.cloud.ConfluenceCloud.get")
@@ -489,9 +600,32 @@ class TestConfluenceV2(unittest.TestCase):
 
         # Assertions
         mock_get.assert_called_once_with(
-            "api/v2/search", params={"limit": 10, "cql": "type = 'page' AND space.id = '123'", "excerpt": "false"}
+            "rest/api/search", params={"limit": 10, "cql": "type = 'page' AND space.id = '123'", "excerpt": "none"}
         )
         self.assertEqual(response, mock_response)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get")
+    def test_cql(self, mock_get):
+        mock_response = {"results": [{"content": {"id": "123"}}], "_links": {}}
+        mock_get.return_value = mock_response
+
+        response = self.confluence_v2.cql('space = "TEAM" and type = page')
+
+        mock_get.assert_called_once_with(
+            "rest/api/search", params={"cql": 'space = "TEAM" and type = page', "limit": 25}
+        )
+        self.assertEqual(response, mock_response)
+
+    @patch("atlassian.confluence.cloud.ConfluenceCloud.get")
+    def test_cql_with_expand_and_cursor(self, mock_get):
+        mock_get.return_value = {"results": []}
+
+        self.confluence_v2.cql("type = page", limit=10, expand="content.body.storage", cursor="abc")
+
+        mock_get.assert_called_once_with(
+            "rest/api/search",
+            params={"cql": "type = page", "limit": 10, "expand": "content.body.storage", "cursor": "abc"},
+        )
 
     def test_search_no_query_or_cql(self):
         # Test missing both query and cql
@@ -838,9 +972,9 @@ class TestConfluenceV2(unittest.TestCase):
         # Call the method
         response = self.confluence_v2.add_page_label("PAGE123", "test-label")
 
-        # Assertions
-        expected_data = {"name": "test-label"}
-        mock_post.assert_called_once_with("api/v2/pages/PAGE123/labels", data=expected_data)
+        # Assertions: v2 has no write endpoint for labels, so v1 is used
+        expected_data = [{"prefix": "global", "name": "test-label"}]
+        mock_post.assert_called_once_with("rest/api/content/PAGE123/label", data=expected_data)
         self.assertEqual(response, mock_response)
 
     def test_add_page_label_empty(self):
@@ -857,9 +991,9 @@ class TestConfluenceV2(unittest.TestCase):
         # Call the method
         response = self.confluence_v2.add_page_labels("PAGE123", ["label1", "label2"])
 
-        # Assertions
-        expected_data = [{"name": "label1"}, {"name": "label2"}]
-        mock_post.assert_called_once_with("api/v2/pages/PAGE123/labels", data=expected_data)
+        # Assertions: v2 has no write endpoint for labels, so v1 is used
+        expected_data = [{"prefix": "global", "name": "label1"}, {"prefix": "global", "name": "label2"}]
+        mock_post.assert_called_once_with("rest/api/content/PAGE123/label", data=expected_data)
         self.assertEqual(response, mock_response)
 
     def test_add_page_labels_empty(self):
@@ -876,7 +1010,7 @@ class TestConfluenceV2(unittest.TestCase):
         result = self.confluence_v2.delete_page_label("PAGE123", "test-label")
 
         # Assertions
-        mock_delete.assert_called_once_with("api/v2/pages/PAGE123/labels", params={"name": "test-label"})
+        mock_delete.assert_called_once_with("rest/api/content/PAGE123/label", params={"name": "test-label"})
         self.assertTrue(result)
 
     def test_delete_page_label_empty(self):
@@ -1131,7 +1265,7 @@ class TestConfluenceV2(unittest.TestCase):
         result = self.confluence_v2.get_whiteboard_children(whiteboard_id=whiteboard_id, cursor=cursor, limit=limit)
 
         mock_get_paged.assert_called_with(
-            "api/v2/whiteboards/123456/children", params={"cursor": cursor, "limit": limit}
+            "api/v2/whiteboards/123456/direct-children", params={"cursor": cursor, "limit": limit}
         )
 
         self.assertEqual(len(result), 2)
@@ -1497,7 +1631,7 @@ class TestConfluenceV2(unittest.TestCase):
         mock_delete.return_value = None
 
         result = self.confluence_v2.delete_comment(comment_id)
-        mock_delete.assert_called_with("api/v2/comments/12345")
+        mock_delete.assert_called_with("api/v2/footer-comments/12345")
         self.assertTrue(result)
 
     @patch("atlassian.confluence.cloud.ConfluenceCloud._get_paged")

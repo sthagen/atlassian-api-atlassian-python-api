@@ -57,14 +57,18 @@ class PullRequests(BitbucketCloudBase):
 
         return self.__get_object(self.post(None, data))
 
-    def each(self, q=None, sort=None):
+    def each(self, q=None, sort=None, state=None):
         """
         Returns the list of pull requests in this repository.
 
-        :param q: string: Query string to narrow down the response.
-                          See https://developer.atlassian.com/bitbucket/api/2/reference/meta/filtering for details.
+        :param q: string or list: Query string to narrow down the response. A list of
+                                  conditions is combined with OR, e.g. ['state="OPEN"', 'state="MERGED"'].
+                                  See https://developer.atlassian.com/bitbucket/api/2/reference/meta/filtering for details.
         :param sort: string: Name of a response property to sort results.
                              See https://developer.atlassian.com/bitbucket/api/2/reference/meta/filtering for details.
+        :param state: string or list: Only pull requests in these states (PullRequest.STATE_OPEN,
+                                      STATE_MERGED, STATE_DECLINED, STATE_SUPERSEDED).
+                                      Bitbucket returns only open pull requests by default.
 
         :return: A generator for the PullRequest objects
 
@@ -74,7 +78,9 @@ class PullRequests(BitbucketCloudBase):
         if sort is not None:
             params["sort"] = sort
         if q is not None:
-            params["q"] = q
+            params["q"] = q if isinstance(q, str) else " OR ".join(f"({condition})" for condition in q)
+        if state is not None:
+            params["state"] = [state] if isinstance(state, str) else list(state)
         for pr in self._get_paged(None, trailing=True, params=params):
             yield self.__get_object(super(PullRequests, self).get(pr.get("id")))
 
@@ -103,10 +109,16 @@ class PullRequest(BitbucketCloudBase):
     MERGE_COMMIT = "merge_commit"
     MERGE_SQUASH = "squash"
     MERGE_FF = "fast_forward"
+    MERGE_SQUASH_FF = "squash_fast_forward"
+    MERGE_REBASE_FF = "rebase_fast_forward"
+    MERGE_REBASE = "rebase_merge"
     MERGE_STRATEGIES = [
         MERGE_COMMIT,
         MERGE_SQUASH,
         MERGE_FF,
+        MERGE_SQUASH_FF,
+        MERGE_REBASE_FF,
+        MERGE_REBASE,
     ]
     STATE_OPEN = "OPEN"
     STATE_DECLINED = "DECLINED"
@@ -216,11 +228,41 @@ class PullRequest(BitbucketCloudBase):
 
     @property
     def has_conflict(self):
-        """Returns True if any of the changes in the PR cause conflicts."""
-        for diffstat in self.diffstat():
-            if diffstat.has_conflict:
-                return True
+        """
+        Returns True if merging the PR would cause Git conflicts.
+
+        Uses the pull request conflicts endpoint; the diffstat of a pull request does not
+        report conflicts.
+        """
+        for _ in self.conflicts():
+            return True
         return False
+
+    def conflicts(self):
+        """
+        Returns a generator of the file conflicts that merging the PR would cause.
+
+        Each conflict is a dict with ``path``, ``scenario`` (e.g. ``content``, ``delete_modify``,
+        ``rename``) and ``message``.
+
+        API docs: https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-conflicts-get
+        """
+        return self._get_paged("conflicts")
+
+    def mergeability_checks(self, include_git_check=True):
+        """
+        Returns the checks Bitbucket runs before merging the PR, as a list of dicts.
+
+        Each check has ``type`` (e.g. ``git_mergeability_check``, ``standard_merge_check``),
+        ``status`` (PASSED, FAILED, PENDING, SKIPPED or UNKNOWN), ``required`` and ``blocking``.
+        The ``git_mergeability_check`` has ``reason``: clean, conflicts or merge_impossible.
+
+        :param include_git_check: bool: False skips the Git conflict evaluation, which is expensive.
+
+        API docs: https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/#api-repositories-workspace-repo-slug-pullrequests-pull-request-id-mergeability-checks-get
+        """
+        params = {} if include_git_check else {"q": 'type!="git_mergeability_check"'}
+        return self.get("mergeability/checks", params=params).get("values", [])
 
     def diffstat(self):
         """
@@ -401,8 +443,8 @@ class PullRequest(BitbucketCloudBase):
     def merge(self, merge_strategy=None, close_source_branch=None):
         """
         Merges the pull request if it's open
-        :param merge_strategy: string:  Merge strategy (one of PullRequest.MERGE_COMMIT, PullRequest.MERGE_SQUASH, PullRequest.MERGE_FF), if None default merge strategy will be used
-        :param close_source_branch: boolean: Close the source branch after merge, default PR option
+        :param merge_strategy: string:  Merge strategy (one of PullRequest.MERGE_STRATEGIES), if None default merge strategy will be used
+        :param close_source_branch: boolean: Close the source branch after merge, if None the pull request's option is used
 
         API docs: https://developer.atlassian.com/bitbucket/api/2/reference/resource/repositories/%7Bworkspace%7D/%7Brepo_slug%7D/pullrequests/%7Bpull_request_id%7D/merge
         """
@@ -412,7 +454,7 @@ class PullRequest(BitbucketCloudBase):
             raise ValueError(f"merge_strategy must be {self.MERGE_STRATEGIES}")
 
         data = {
-            "close_source_branch": close_source_branch or self.close_source_branch,
+            "close_source_branch": self.close_source_branch if close_source_branch is None else close_source_branch,
             "merge_strategy": merge_strategy,
         }
 

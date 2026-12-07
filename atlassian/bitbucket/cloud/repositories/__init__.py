@@ -14,7 +14,7 @@ from .hooks import Hooks
 from .issues import Issues
 from .pipelines import Pipelines
 from .pullRequests import PullRequests
-from .refs import Branches, Tags
+from .refs import Branches, RepositoryRefs, Tags
 from .repositoryVariables import RepositoryVariables
 from .userPermissions import UserPermissions
 from ..base import BitbucketCloudBase
@@ -284,6 +284,7 @@ class Repository(BitbucketCloudBase):
             f"{self.url}/pipelines_config/variables", **self._new_session_args
         )
         self.__tags = Tags(f"{self.url}/refs/tags", **self._new_session_args)
+        self.__refs = RepositoryRefs(f"{self.url}/refs", **self._new_session_args)
         self.__user_permissions = UserPermissions(f"{self.url}/permissions-config/users", **self._new_session_args)
         self.__downloads = Downloads(f"{self.url}/downloads", **self._new_session_args)
 
@@ -383,6 +384,56 @@ class Repository(BitbucketCloudBase):
         """The repository avatar"""
         return self.get(self.get_link("avatar"), absolute=True)
 
+    def fork(self, name=None, workspace=None, project_key=None, is_private=None, description=None):
+        """
+        Fork the repository.
+
+        :param name: string (default is None): Name of the fork. Default: the name of this repository.
+        :param workspace: string (default is None): Workspace slug of the fork. Default: the
+                                                    authenticated user's workspace.
+        :param project_key: string (default is None): Project key in the target workspace.
+        :param is_private: boolean (default is None): Whether the fork is private. A fork of a
+                                                      private repository must stay private.
+        :param description: string (default is None): Description of the fork.
+
+        :return: The forked Repository object
+
+        API docs:
+        https://developer.atlassian.com/cloud/bitbucket/rest/api-group-repositories/#api-repositories-workspace-repo-slug-forks-post
+        """
+        data = {}
+        if name is not None:
+            data["name"] = name
+        if workspace is not None:
+            data["workspace"] = {"slug": workspace}
+        if project_key is not None:
+            data["project"] = {"key": project_key}
+        if is_private is not None:
+            data["is_private"] = is_private
+        if description is not None:
+            data["description"] = description
+        return Repository(self.post("forks", data=data), **self._new_session_args)
+
+    def each_fork(self, q=None, sort=None):
+        """
+        Return the forks of the repository.
+
+        :param q: string: Query string to narrow down the response.
+        :param sort: string: Name of a response property to sort results.
+
+        :return: A generator for the forked Repository objects
+
+        API docs:
+        https://developer.atlassian.com/cloud/bitbucket/rest/api-group-repositories/#api-repositories-workspace-repo-slug-forks-get
+        """
+        params = {}
+        if q is not None:
+            params["q"] = q
+        if sort is not None:
+            params["sort"] = sort
+        for fork in self._get_paged("forks", params=params):
+            yield Repository(fork, **self._new_session_args)
+
     def get_source_file(self, commit, path):
         """Return the raw bytes of a file at a branch, tag, or commit.
 
@@ -413,6 +464,53 @@ class Repository(BitbucketCloudBase):
         if source_path:
             endpoint = f"{endpoint}/{source_path}"
         return self.get(endpoint)
+
+    def commit_files(self, files=None, message=None, branch=None, author=None, parent=None, delete=None):
+        """Create a commit that adds, updates or deletes files.
+
+        :param files: dict: repository-relative path -> new content (str, bytes or a binary file object).
+        :param message: string (default is None): The commit message.
+        :param branch: string (default is None): The branch to commit to. A new branch is created
+                                                 when it does not exist. Default: the main branch.
+        :param author: string (default is None): ``"Name <email>"``. Default: the authenticated user.
+        :param parent: string (default is None): Hash of the parent commit. On an existing branch
+                                                 Bitbucket answers 409 when it is not the branch head.
+        :param delete: list (default is None): Repository-relative paths to delete.
+
+        :return: The hash of the new commit, or None if Bitbucket did not report it.
+
+        API docs:
+        https://developer.atlassian.com/cloud/bitbucket/rest/api-group-source/#api-repositories-workspace-repo-slug-src-post
+        """
+        if not files and not delete and branch is None:
+            raise ValueError("files, delete or branch is required")
+        if isinstance(delete, str):
+            raise TypeError("delete must be a list of paths")
+        data = {}
+        for key, value in (
+            ("message", message),
+            ("branch", branch),
+            ("author", author),
+            ("parents", parent),
+            ("files", list(delete) if delete else None),
+        ):
+            if value is not None:
+                data[key] = value
+
+        # The field name is the file path. A leading slash keeps a file called
+        # e.g. "message" from being read as the commit message.
+        uploads = {}
+        for path, content in (files or {}).items():
+            if isinstance(content, str):
+                content = content.encode("utf-8")
+            uploads["/" + path.lstrip("/")] = (path.lstrip("/").rsplit("/", 1)[-1], content)
+
+        if uploads:
+            response = self.post("src", data=data, files=uploads, advanced_mode=True)
+        else:
+            response = self.post("src", data=data, headers=self.form_token_headers, advanced_mode=True)
+        location = response.headers.get("Location")
+        return location.rstrip("/").rsplit("/", 1)[-1] if location else None
 
     @property
     def branch_restrictions(self):
@@ -463,6 +561,11 @@ class Repository(BitbucketCloudBase):
     def pullrequests(self):
         """The repository pull requests"""
         return self.__pullrequests
+
+    @property
+    def refs(self):
+        """The repository branches and tags."""
+        return self.__refs
 
     @property
     def repository_variables(self):

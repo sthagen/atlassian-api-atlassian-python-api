@@ -303,6 +303,12 @@ Manage projects
     # Using " " string (space) for username gives All the active users who have browse permission for a project
     jira.get_users_with_browse_permission_to_a_project(username, issue_key=None, project_key=None, start=0, limit=100)
 
+    # Returns active users that match the username search string and have ALL the given permissions
+    # (comma separated keys, e.g. "BROWSE_PROJECTS,ASSIGNABLE_USER") for a project or an issue.
+    # Uses rest/api/2/user/permission/search. On Jira Cloud use
+    # JiraCloud.find_users_with_all_permissions(permissions=..., project_key=..., query=...)
+    jira.get_user_with_permission_by_project("BROWSE_PROJECTS", username="john", project_key="ABC", start=0, limit=50)
+
     # Get existing custom fields or find by filter
     jira.get_custom_fields(search=None, start=1, limit=50):
 
@@ -379,13 +385,15 @@ Manage issues
     # Get status ID from name
     jira.get_status_id_from_name(status_name)
 
-    # Get transition id to status name
+    # Get transition id to status name (matches target status, then transition name;
+    # case-insensitive, surrounding whitespace ignored). Returns None if nothing matches
     jira.get_transition_id_to_status_name(issue_key, status_name)
 
     # Transition issue
     jira.issue_transition(issue_key, status)
 
-    # Set issue status
+    # Set issue status (status_name may be the target status or the transition name);
+    # raises ValueError if no available transition matches
     jira.set_issue_status(issue_key, status_name, fields=None)
 
     # Set issue status by transition_id
@@ -476,6 +484,13 @@ Manage issues
     # Add Comments
     jira.issue_add_comment(issue_id_or_key, "This is a sample comment string.")
 
+    # Add a comment and pin it to the top of the issue (Data Center with pinned comments)
+    jira.issue_add_comment(issue_id_or_key, "Read this first", pin=True)
+
+    # Pin or unpin an existing comment (Data Center; Jira Cloud has no REST endpoint for this)
+    jira.issue_pin_comment(issue_id_or_key, comment_id)
+    jira.issue_unpin_comment(issue_id_or_key, comment_id)
+
     # Edit Comments
     jira.issue_edit_comment(issue_key, comment_id, comment, visibility=None, notify_users=True)
 
@@ -488,8 +503,15 @@ Manage issues
     # Get comments over all issues by ids
     jira.issues_get_comments_by_id(comment_id, [comment_id...])
 
+    # Newest comments by a user across issues (Jira Server/Data Center), newest first.
+    # user=None means the current user; days filters issue update time, not comment time;
+    # text is a case-insensitive regex on the comment body.
+    jira.recent_comments(user=None, days=90, limit=10, text=None, project=None)
+
     # Get change history for an issue
-    jira.get_issue_changelog(issue_key)
+    # On Jira Server/Data Center start/limit are applied to the returned histories;
+    # advanced_mode=True returns the raw requests.Response
+    jira.get_issue_changelog(issue_key, start=None, limit=None, advanced_mode=None)
 
     # Get property keys from an issue
     jira.get_issue_property_keys(issue_key)
@@ -504,12 +526,30 @@ Manage issues
     # Delete issue property
     jira.delete_issue_property(issue_key, property_key)
 
-    # Get worklog for an issue
-    jira.issue_get_worklog(issue_key)
+    # Get one page of worklogs for an issue (startAt, maxResults, total, worklogs)
+    # started_after/started_before are UNIX timestamps in milliseconds (Jira Cloud)
+    jira.issue_get_worklog(issue_key, start=None, limit=None, started_after=None, started_before=None)
+
+    # Get all worklogs for an issue, following the pages
+    jira.issue_get_all_worklogs(issue_key, started_after=None, started_before=None)
 
     # Create a new worklog entry for an issue
     # started is a date string in the format %Y-%m-%dT%H:%M:%S.000+0000%z
     jira.issue_worklog(issue_key, started, time_in_sec)
+
+    # Development information (commits, branches, pull requests, builds) of an issue.
+    # Uses the internal dev-status API of the Jira UI; a key is resolved to the numeric issue id.
+    jira.get_issue_dev_status_summary(issue_key)
+    # application_type: stash (Bitbucket Server/DC), bitbucket, github, githube, gitlab, ...
+    # data_type: repository (commits, default), pullrequest, branch, build
+    jira.get_issue_dev_status_detail(issue_key, application_type, data_type="repository")
+
+    # Example: list the commits linked to an issue from Bitbucket Server/Data Center
+    detail = jira.get_issue_dev_status_detail(issue_key, "stash", data_type="repository")
+    for instance in detail["detail"]:
+        for repository in instance["repositories"]:
+            for commit in repository["commits"]:
+                print(repository["name"], commit["displayId"], commit["message"])
 
     # Scrap regex matches from issue description and comments:
     jira.scrap_regex_from_issue(issue_key, regex)
@@ -529,6 +569,44 @@ Manage issues
     field_name = "Custom Field"
     jira.get_autocomplete_suggestion(field_name, field_value=None, predicate_name=None, predicate_value=None)
 
+Dates, times and time zones
+---------------------------
+
+Jira returns date-time fields (``created``, ``updated``, ``resolutiondate``,
+worklog ``started``, custom date-time fields, ...) as ISO-8601 strings with the
+offset of the Jira instance (Server/Data Center) or of the site default time
+zone (Cloud), e.g. ``2024-07-08T10:15:30.000+0300``. The time zone in the
+user's profile is applied only to the user interface and to the display
+strings of ``expand="renderedFields"``; the library returns the values
+unchanged.
+
+The value is the correct point in time, so it can be converted to the user's
+time zone, which ``myself()`` returns as an IANA name such as
+``Europe/Berlin``:
+
+.. code-block:: python
+
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    user_tz = ZoneInfo(jira.myself()["timeZone"])
+
+    def to_user_tz(value):
+        # Jira omits the milliseconds in some fields
+        for fmt in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
+            try:
+                return datetime.strptime(value, fmt).astimezone(user_tz)
+            except ValueError:
+                pass
+        raise ValueError(f"Not a Jira date-time: {value!r}")
+
+    issue = jira.issue("ABC-1", fields="created,updated")
+    print(to_user_tz(issue["fields"]["created"]))
+
+On Python 3.11 and later, ``datetime.fromisoformat(value)`` parses these values
+as well. Date-only fields such as ``duedate`` (``2024-07-08``) have no time and
+no time zone.
+
 Epic Issues
 -------------
 
@@ -545,8 +623,8 @@ Epic Issues
     # Get agile board by filter id
     jira.get_agile_board_by_filter_id(filter_id)
 
-    # Issues within an Epic
-    jira.epic_issues(epic_key)
+    # Issues within an Epic (one page; page with start/limit, filter with jql)
+    jira.epic_issues(epic_key, fields="*all", expand=None, start=0, limit=None, jql=None)
 
     # Returns all epics from the board, for the given board Id.
     # This only includes epics that the user has permission to view.
@@ -569,7 +647,9 @@ Epic Issues
     # Get all issues that belong to an epic, for a given epic ID or key
     jira.get_issues_in_epic(epic_id_or_key, jql="", validate_query="", fields="*all", expand="", start=0, limit=50)
 
-    # Move issues to an epic
+    # Move issues to an epic (link them to the epic). This uses the Agile API, so it works even when
+    # the "Epic Link" field is not on the edit screen, where update_issue_field() fails with
+    # "Field ... cannot be set. It is not on the appropriate screen, or unknown."
     jira.move_issues_to_epic(epic_id_or_key, issues_list)
 
     # Update the rank of an epic
@@ -707,6 +787,9 @@ Attachments actions
 
     # Add attachment (IO Object) to issue
     jira.add_attachment_object(issue_key, attachment)
+
+    # Add an in-memory attachment (e.g. io.BytesIO) to issue with a file name
+    jira.add_attachment_object(issue_key, attachment, filename="report.csv")
 
     # Gets the binary raw data of single attachment in bytes.
     jira.get_attachment_content(attachment_id)

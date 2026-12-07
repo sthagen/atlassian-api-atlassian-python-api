@@ -1,6 +1,7 @@
 # coding=utf-8
 import logging
 from enum import Enum
+from itertools import islice
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
@@ -8,6 +9,7 @@ from deprecated import deprecated
 from requests import HTTPError
 
 from atlassian.bitbucket.cloud import Cloud
+from atlassian.errors import ApiConflictError, ApiNotFoundError, ApiValueError
 
 from .base import BitbucketBase
 
@@ -988,6 +990,29 @@ class Bitbucket(BitbucketBase):
         )
         return self.post(url)
 
+    def _url_repo_watch(self, project_key, repository_slug):
+        return f"{self._url_repo(project_key, repository_slug)}/watch"
+
+    def watch_repo(self, project_key, repository_slug):
+        """
+        Make the authenticated user watch the repository.
+        The authenticated user must have REPO_READ permission for the repository to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :return:
+        """
+        return self.post(self._url_repo_watch(project_key, repository_slug))
+
+    def unwatch_repo(self, project_key, repository_slug):
+        """
+        Make the authenticated user stop watching the repository.
+        The authenticated user must have REPO_READ permission for the repository to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :return:
+        """
+        return self.delete(self._url_repo_watch(project_key, repository_slug))
+
     def reindex_repo_dev_panel(self, project_key, repository_slug):
         """
         Reindex all the Jira issues related to this repository_slug, including branches and pull requests.
@@ -1133,11 +1158,15 @@ class Bitbucket(BitbucketBase):
     def fork_repository(self, project_key, repository_slug, new_repository_slug):
         """
         Forks a repository within the same project.
+        On Bitbucket Cloud (``cloud=True``) ``project_key`` is the workspace and the fork is
+        created in that workspace.
         :param project_key:
         :param repository_slug:
         :param new_repository_slug:
         :return:
         """
+        if self.cloud:
+            return self._fork_cloud_repository(project_key, repository_slug, new_repository_slug)
         url = self._url_repo(project_key, repository_slug)
         body = {}
         if new_repository_slug is not None:
@@ -1154,16 +1183,29 @@ class Bitbucket(BitbucketBase):
     ):
         """
         Forks a repository to a separate project.
+        On Bitbucket Cloud (``cloud=True``) ``project_key`` is the workspace and ``new_project_key``
+        is the key of a project in that workspace.
         :param project_key: Origin Project Key
         :param repository_slug: Origin repository slug
         :param new_project_key: Project Key of target project
         :param new_repository_slug: Target Repository slug
         :return:
         """
+        if self.cloud:
+            return self._fork_cloud_repository(project_key, repository_slug, new_repository_slug, new_project_key)
         url = self._url_repo(project_key, repository_slug)
         body = {}
         if new_repository_slug is not None and new_project_key is not None:
             body["name"] = new_repository_slug
+            body["project"] = {"key": new_project_key}
+        return self.post(url, data=body)
+
+    def _fork_cloud_repository(self, workspace, repository_slug, new_repository_slug, new_project_key=None):
+        url = self.resource_url(f"repositories/{workspace}/{repository_slug}/forks")
+        body = {}
+        if new_repository_slug is not None:
+            body["name"] = new_repository_slug
+        if new_project_key is not None:
             body["project"] = {"key": new_project_key}
         return self.post(url, data=body)
 
@@ -1444,6 +1486,11 @@ class Bitbucket(BitbucketBase):
         """
         Retrieve the branches matching the supplied filterText param.
         The authenticated user must have REPO_READ permission for the specified repository to call this resource.
+
+        On Bitbucket Cloud (``cloud=True``) ``project_key`` is the workspace and the branches come from
+        ``repositories/{workspace}/{repo_slug}/refs/branches`` in the Cloud format (``name``, ``target``, ...).
+        There ``filter`` matches branch names containing the text, ``limit`` is the page size, and
+        ``start``, ``details`` and ``boost_matches`` do not apply; ``base`` is not supported.
         :param start:
         :param project_key:
         :param repository_slug:
@@ -1456,6 +1503,8 @@ class Bitbucket(BitbucketBase):
         :param boost_matches: Controls whether exact and prefix matches will be boosted to the top
         :return:
         """
+        if self.cloud:
+            return self._get_cloud_branches(project_key, repository_slug, base, filter, limit, order_by)
         url = self._url_repo_branches(project_key, repository_slug)
         params = {}
         if start:
@@ -1470,6 +1519,20 @@ class Bitbucket(BitbucketBase):
             params["orderBy"] = order_by
         params["details"] = details
         params["boostMatches"] = boost_matches
+        return self._get_paged(url, params=params)
+
+    def _get_cloud_branches(self, workspace, repository_slug, base, filter, limit, order_by):
+        if base:
+            raise ValueError("base is not supported in Bitbucket Cloud")
+        params = {}
+        if filter:
+            params["q"] = 'name ~ "{}"'.format(filter.replace("\\", "\\\\").replace('"', '\\"'))
+        if order_by:
+            params["sort"] = {"MODIFICATION": "-target.date", "ALPHABETICAL": "name"}.get(order_by.upper(), order_by)
+        if limit:
+            # Bitbucket Cloud rejects page sizes above 100.
+            params["pagelen"] = min(limit, 100)
+        url = self.resource_url(f"repositories/{workspace}/{repository_slug}/refs/branches")
         return self._get_paged(url, params=params)
 
     def _url_repo_default_branche(self, project_key, repository_slug):
@@ -1504,14 +1567,17 @@ class Bitbucket(BitbucketBase):
 
         The authenticated user must have REPO_WRITE permission for the context repository to call this resource.
 
+        On Bitbucket Cloud (``cloud=True``) ``project_key`` is the workspace, ``start_point`` must be
+        a commit hash (preferably the full hash) and ``message`` is not supported.
+
         :param project_key: The project matching the projectKey supplied in the resource path as shown in URL.
         :type project_key: str
         :param repository_slug: Name of repository where branch is created (i.e. "my_repo").
         :param name: Name of branch to create (i.e. "my_branch").
         :type name: str
-        :param start_point: Name of branch to branch from.
+        :param start_point: Name of branch to branch from (commit hash on Bitbucket Cloud).
         :type start_point: str
-        :param message: Branch message.
+        :param message: Branch message (Server/Data Center only).
         :type message: str
         :return:
             200 - application/json (repository)
@@ -1519,6 +1585,9 @@ class Bitbucket(BitbucketBase):
             404 - application/json (errors)
         :rtype: requests.Response
         """
+        if self.cloud:
+            url = self.resource_url(f"repositories/{project_key}/{repository_slug}/refs/branches")
+            return self.post(url, data={"name": name, "target": {"hash": start_point}})
         url = self._url_repo_branches(project_key, repository_slug)
         data = {"name": name, "startPoint": start_point, "message": message}
         return self.post(url, data=data)
@@ -2011,6 +2080,62 @@ class Bitbucket(BitbucketBase):
         url = self._url_pull_request(project_key, repository_slug, pull_request_id)
         return self.put(url, data=data)
 
+    def edit_pull_request(
+        self,
+        project_key,
+        repository_slug,
+        pull_request_id,
+        title=None,
+        description=None,
+        reviewers=None,
+        destination_branch=None,
+        version=None,
+    ):
+        """
+        Edit the title, description, reviewers or target branch of a pull request (Bitbucket Server/Data Center).
+        Fields that are not given keep their current value; the pull request is fetched when needed.
+        The authenticated user must have REPO_WRITE permission
+        for the repository that this pull request targets to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :param pull_request_id: the ID of the pull request within the repository
+        :param title: OPTIONAL: the new title
+        :param description: OPTIONAL: the new description
+        :param reviewers: OPTIONAL: a user name or a list of user names replacing the current reviewers
+        :param destination_branch: OPTIONAL: the new target branch, e.g. "develop" or "refs/heads/develop"
+        :param version: OPTIONAL: the version of the pull request the edit is based on.
+                        Defaults to the current version; the update fails with a conflict if it is stale.
+        :return:
+        """
+        current = None
+        if version is None or title is None or description is None or reviewers is None:
+            current = self.get_pull_request(project_key, repository_slug, pull_request_id)
+
+        body = {
+            "version": current["version"] if version is None else version,
+            "title": current["title"] if title is None else title,
+        }
+
+        if description is not None:
+            body["description"] = description
+        elif "description" in current:
+            body["description"] = current["description"]
+
+        if reviewers is None:
+            reviewer_names = [reviewer["user"]["name"] for reviewer in current.get("reviewers", [])]
+        elif isinstance(reviewers, str):
+            reviewer_names = [reviewers]
+        else:
+            reviewer_names = reviewers
+        body["reviewers"] = [{"user": {"name": name}} for name in reviewer_names]
+
+        if destination_branch is not None:
+            if not destination_branch.startswith("refs/"):
+                destination_branch = f"refs/heads/{destination_branch}"
+            body["toRef"] = {"id": destination_branch}
+
+        return self.update_pull_request(project_key, repository_slug, pull_request_id, body)
+
     def delete_pull_request(
         self,
         project_key,
@@ -2253,17 +2378,22 @@ class Bitbucket(BitbucketBase):
         parent_id=None,
     ):
         """
-        Add comment into pull request
-        :param project_key:
+        Add comment into pull request.
+        On Bitbucket Cloud (cloud=True) the comment is sent as {"content": {"raw": text}},
+        on Server/Data Center as {"text": text}.
+        :param project_key: the project key (the workspace on Bitbucket Cloud)
         :param repository_slug:
         :param pull_request_id: the ID of the pull request within the repository
-        :param text comment text
-        :param parent_id parent comment id
+        :param text: comment text (markdown on Bitbucket Cloud)
+        :param parent_id: OPTIONAL: parent comment id to reply to
 
         :return:
         """
         url = self._url_pull_request_comments(project_key, repository_slug, pull_request_id)
-        body = {"text": text}
+        if self.cloud:
+            body = {"content": {"raw": text}}
+        else:
+            body = {"text": text}
         if parent_id:
             body["parent"] = {"id": parent_id}
         return self.post(url, data=body)
@@ -2440,6 +2570,43 @@ class Bitbucket(BitbucketBase):
         url = self._url_pull_request_blocker_comments(project_key, repository_slug, pull_request_id)
         return self.get(url)
 
+    def add_pull_request_task(self, project_key, repository_slug, pull_request_id, text, parent_id=None):
+        """
+        Add a task to a pull request (Bitbucket Server / Data Center 7.2+).
+        Since 7.2 a task is a comment with ``severity=BLOCKER``. Its text is markdown,
+        so line breaks are kept, unlike tasks created with the legacy ``add_task``.
+        :param project_key: The project key
+        :param repository_slug: The repository slug
+        :param pull_request_id: The pull request id
+        :param text: The task text (markdown)
+        :param parent_id: OPTIONAL: id of the comment to attach the task to
+        :return: The created task (comment) object
+        """
+        if self.cloud:
+            raise ValueError("add_pull_request_task is not supported in Bitbucket Cloud")
+        url = self._url_pull_request_comments(project_key, repository_slug, pull_request_id)
+        data = {"text": text, "severity": "BLOCKER"}
+        if parent_id is not None:
+            data["parent"] = {"id": parent_id}
+        return self.post(url, data=data)
+
+    def set_pull_request_task_state(self, project_key, repository_slug, pull_request_id, task_id, state, task_version):
+        """
+        Resolve or reopen a pull request task created by ``add_pull_request_task``.
+        :param project_key: The project key
+        :param repository_slug: The repository slug
+        :param pull_request_id: The pull request id
+        :param task_id: The task (comment) id
+        :param state: ``RESOLVED`` or ``OPEN``
+        :param task_version: The current version of the task (comment)
+        :return: The updated task (comment) object
+        """
+        state = state.upper()
+        if state not in ("OPEN", "RESOLVED"):
+            raise ValueError("state must be 'OPEN' or 'RESOLVED'")
+        url = self._url_pull_request_comment(project_key, repository_slug, pull_request_id, task_id)
+        return self.put(url, data={"version": task_version, "state": state})
+
     def decline_pull_request(self, project_key, repository_slug, pr_id, pr_version):
         """
         Decline a pull request.
@@ -2478,7 +2645,9 @@ class Bitbucket(BitbucketBase):
 
     def add_task(self, anchor, text):
         """
-        Add task to the comment
+        Add task to the comment using the legacy tasks API.
+        The tasks API is deprecated since Bitbucket Server 7.2 and shows the text
+        without line breaks. Use ``add_pull_request_task`` on 7.2 and later.
         :param anchor: ID of the comment,
         :param text: task text
         :return:
@@ -2560,10 +2729,15 @@ class Bitbucket(BitbucketBase):
         :param repository_slug: my_shiny_repo
         :param pr_id: 2341
         :param merge_message: "feat: add new file handler"
-        :param pr_version:
-        :param close_source_branch: True
+        :param pr_version: the current version of the pull request (Server/Data Center)
+        :param close_source_branch: True to delete the source branch after the merge.
+            Bitbucket Cloud does this as part of the merge. The Server/Data Center merge endpoint
+            has no such option, so the branch is deleted with ``delete_branch`` once the merge
+            succeeded, at the commit that was merged. When that fails, e.g. because the branch
+            received new commits or the user cannot delete it, a warning is logged and the
+            branch is kept; the merge itself has already happened.
         :param merge_strategy:  "squash"
-        :return:
+        :return: the merged pull request
         """
         url = f"{self._url_pull_request(project_key, repository_slug, pr_id)}/merge"
         params = {}
@@ -2575,7 +2749,21 @@ class Bitbucket(BitbucketBase):
         }
         if not self.cloud:
             params["version"] = pr_version
-        return self.post(url, data=data, params=params)
+        response = self.post(url, data=data, params=params)
+        if close_source_branch and not self.cloud:
+            merged = response.json() if self.advanced_mode else response
+            source = merged["fromRef"]
+            source_repository = source["repository"]
+            try:
+                self.delete_branch(
+                    source_repository["project"]["key"],
+                    source_repository["slug"],
+                    source["id"],
+                    end_point=source["latestCommit"],
+                )
+            except HTTPError as e:
+                log.warning("Pull request %s was merged, but its source branch %s was kept: %s", pr_id, source["id"], e)
+        return response
 
     def reopen_pull_request(self, project_key, repository_slug, pr_id, pr_version):
         """
@@ -2679,12 +2867,12 @@ class Bitbucket(BitbucketBase):
         :param with_counts: OPTIONAL: optionally include the total number of commits and total number of unique authors
         :param avatar_size: OPTIONAL: if present the service adds avatar URLs for commit authors.
         :param avatar_scheme: OPTIONAL: the desired scheme for the avatar URL
-        :param limit: OPTIONAL: The limit of the number of commits to return, this may be restricted by
-               fixed system limits. Default by built-in method: None
+        :param limit: OPTIONAL: The maximum number of commits to return in total (all pages included).
+               It is also used as page size, which the server may cap. Default: None (all commits)
         :param until: OPTIONAL: The commit ID or ref (inclusively) to retrieve commits before
         :param since: OPTIONAL: The commit ID or ref (exclusively) to retrieve commits after
         :param path: OPTIONAL: An optional path to filter commits by
-        :return:
+        :return: A generator-like iterator over the commits
         """
         url = self._url_commits(project_key, repository_slug)
         params = {"merges": merges}
@@ -2712,7 +2900,10 @@ class Bitbucket(BitbucketBase):
             params["until"] = until
         if path:
             params["path"] = path
-        return self._get_paged(url, params=params)
+        commits = self._get_paged(url, params=params)
+        if limit:
+            return islice(commits, limit)
+        return commits
 
     def get_commit_changes(self, project_key, repository_slug, hash_newest=None, merges="include", commit_id=None):
         """
@@ -2786,6 +2977,42 @@ class Bitbucket(BitbucketBase):
     def get_pull_requests_contain_commit(self, project_key, repository_slug, commit):
         url = self._url_commit_pull_requests(project_key, repository_slug, commit)
         return (self.get(url) or {}).get("values")
+
+    def _url_commit_comments(self, project_key, repository_slug, commit_id):
+        return f"{self._url_commit(project_key, repository_slug, commit_id)}/comments"
+
+    def get_commit_comments(self, project_key, repository_slug, commit_id, start=0, limit=None):
+        """
+        Get the discussion comments of a commit.
+        The authenticated user must have REPO_READ permission for the repository to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :param commit_id: the commit ID (SHA1)
+        :param start:
+        :param limit: OPTIONAL: The limit of the number of comments to return, this may be restricted by
+                fixed system limits. Default by built-in method: None
+        :return: A generator for the comment objects
+        """
+        url = self._url_commit_comments(project_key, repository_slug, commit_id)
+        params = {}
+        if start:
+            params["start"] = start
+        if limit:
+            params["limit"] = limit
+        return self._get_paged(url, params=params)
+
+    def add_commit_comment(self, project_key, repository_slug, commit_id, text):
+        """
+        Add a discussion comment to a commit.
+        The authenticated user must have REPO_READ permission for the repository to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :param commit_id: the commit ID (SHA1)
+        :param text: the comment text
+        :return: the created comment
+        """
+        url = self._url_commit_comments(project_key, repository_slug, commit_id)
+        return self.post(url, data={"text": text})
 
     def get_changelog(
         self,
@@ -2952,7 +3179,8 @@ class Bitbucket(BitbucketBase):
         :param at: OPTIONAL ref string
         :param markup: if present or "true", triggers the raw content to be markup-rendered and returned as HTML;
             otherwise, if not specified, or any value other than "true" the content is streamed without markup.
-        :return:
+        :return: the file content as raw ``bytes``, exactly as stored (not base64-encoded).
+            Use ``.decode("utf-8")`` to get the text of a text file.
         """
         url = f"{self._url_repo(project_key, repository_slug)}/raw/{filename}"
         params = {}
@@ -2962,6 +3190,65 @@ class Bitbucket(BitbucketBase):
             params["markup"] = markup
         headers = self.form_token_headers
         return self.get(url, params=params, not_json_response=True, headers=headers)
+
+    def browse(self, project_key, repository_slug, path="", at=None):
+        """
+        Browse a directory or a file of a repository, following all result pages.
+        The authenticated user must have REPO_READ permission for the specified repository to call this resource.
+        :param project_key:
+        :param repository_slug:
+        :param path: OPTIONAL: path inside the repository, the repository root by default
+        :param at: OPTIONAL: the commit ID or ref (e.g. a branch or tag) to browse at.
+                   If not specified the default branch will be used instead.
+        :return: {"type": "DIRECTORY" | "FILE", "entries": [directory children], "lines": [file lines]}
+        :raises ApiNotFoundError: if the path or the ref does not exist
+        """
+        url = self._url_file(project_key, repository_slug, path)
+        params = {}
+        if at is not None:
+            params["at"] = at
+        node_type = "FILE"
+        entries = []
+        lines = []
+        while True:
+            try:
+                response = self.get(url, params=params) or {}
+            except HTTPError as e:
+                if e.response is not None and e.response.status_code == 404:
+                    raise ApiNotFoundError(
+                        f"Path '{path}' was not found in {project_key}/{repository_slug}"
+                        + (f" at '{at}'" if at is not None else ""),
+                        reason=e,
+                    ) from e
+                raise
+            if "children" in response:
+                node_type = "DIRECTORY"
+                page = response["children"]
+                entries.extend(page.get("values", []))
+            else:
+                page = response
+                lines.extend(page.get("lines", []))
+            if page.get("nextPageStart") is None:
+                break
+            params["start"] = page["nextPageStart"]
+        return {"type": node_type, "entries": entries, "lines": lines}
+
+    def get_file(self, project_key, repository_slug, path, at=None):
+        """
+        Get the text content of a file, joined from all its lines.
+        Use get_content_of_file for the raw (e.g. binary) content.
+        :param project_key:
+        :param repository_slug:
+        :param path: path of the file inside the repository
+        :param at: OPTIONAL: the commit ID or ref (e.g. a branch or tag) to read the file at
+        :return: str
+        :raises ApiNotFoundError: if the path or the ref does not exist
+        :raises ApiValueError: if the path is a directory
+        """
+        result = self.browse(project_key, repository_slug, path, at=at)
+        if result["type"] == "DIRECTORY":
+            raise ApiValueError(f"Path '{path}' in {project_key}/{repository_slug} is a directory, not a file")
+        return "\n".join(line.get("text", "") for line in result["lines"])
 
     def _url_branches_permissions(self, project_key, permission_id=None, repository_slug=None):
         if repository_slug is None:
@@ -2983,16 +3270,17 @@ class Bitbucket(BitbucketBase):
     def get_branches_permissions(
         self,
         project_key,
-        permission_id,
+        permission_id=None,
         repository_slug=None,
         start=0,
         limit=25,
     ):
         """
-        Get branches permissions from a given repo
+        Get one page of branch permissions of a repository, or of a project when repository_slug is None.
+        Project branch permissions apply to every repository in the project.
         :param project_key:
-        :param permission_id:
-        :param repository_slug:
+        :param permission_id: OPTIONAL: id of a single restriction; None lists the restrictions
+        :param repository_slug: OPTIONAL: None for the project-level branch permissions
         :param start:
         :param limit:
         :return:
@@ -3004,6 +3292,21 @@ class Bitbucket(BitbucketBase):
         if start:
             params["start"] = start
         return self.get(url, params=params)
+
+    @staticmethod
+    def _branch_permission_exceptions(name, values):
+        """
+        Normalize an exception list of set_branches_permissions to a list.
+        A bare string is rejected: it is a common mistake that the server would not accept as a list.
+        """
+        if values is None:
+            return []
+        if not isinstance(values, (list, tuple)):
+            raise TypeError(
+                f"{name} must be a list (or tuple), got {type(values).__name__}: {values!r}. "
+                f"Use e.g. {name}=[{values!r}]"
+            )
+        return list(values)
 
     def set_branches_permissions(
         self,
@@ -3020,31 +3323,49 @@ class Bitbucket(BitbucketBase):
         limit=25,
     ):
         """
-        Create a restriction for the supplied branch or set of branches to be applied to the given repository.
+        Create a restriction for the supplied branch or set of branches to be applied to the given repository,
+        or to every repository of the project when repository_slug is None (project branch permissions).
         Allows creating multiple restrictions at once.
         To use multiple restrictions you should format payload manually -
         see the bitbucket-branch-restrictions.py example.
         Reference: https://docs.atlassian.com/bitbucket-server/rest/6.8.0/bitbucket-ref-restriction-rest.html
-        :param project_key:
-        :param multiple_permissions:
-        :param matcher_type:
-        :param matcher_value:
-        :param permission_type:
-        :param repository_slug:
-        :param except_users:
-        :param except_groups:
-        :param except_access_keys:
+
+        Example (prevent deletion of ``master`` for everyone except two users, a group and an access key)::
+
+            bitbucket.set_branches_permissions(
+                "PROJECT_KEY",
+                matcher_type="branch",
+                matcher_value="master",
+                permission_type="no-deletes",
+                repository_slug="repository_slug",
+                except_users=["jsmith", "admin"],
+                except_groups=["release-managers"],
+                except_access_keys=[123],
+            )
+
+        :param project_key: The project key
+        :param multiple_permissions: OPTIONAL: a list of restriction dicts sent as-is (bulk create).
+                                     The matcher/permission/except_* arguments are ignored when it is given.
+        :param matcher_type: The matcher type, e.g. "branch", "pattern", "model-branch" or "model-category"
+        :param matcher_value: The matcher value, e.g. "master" or "refs/tags/**"
+        :param permission_type: The restriction type: "read-only", "no-deletes", "fast-forward-only"
+                                or "pull-request-only"
+        :param repository_slug: OPTIONAL: the repository slug; the restriction is created on the project if omitted
+        :param except_users: OPTIONAL: list of user names (slugs) exempted from the restriction,
+                             e.g. ["jsmith", "admin"]
+        :param except_groups: OPTIONAL: list of group names exempted from the restriction,
+                              e.g. ["stash-users", "release-managers"]
+        :param except_access_keys: OPTIONAL: list of SSH access key ids (int) exempted from the restriction,
+                                   e.g. [123, 456]
         :param start:
         :param limit:
+        :raises TypeError: if one of except_users, except_groups or except_access_keys is not a list or tuple
         :return:
         """
         url = self._url_branches_permissions(project_key=project_key, repository_slug=repository_slug)
-        if except_users is None:
-            except_users = []
-        if except_groups is None:
-            except_groups = []
-        if except_access_keys is None:
-            except_access_keys = []
+        except_users = self._branch_permission_exceptions("except_users", except_users)
+        except_groups = self._branch_permission_exceptions("except_groups", except_groups)
+        except_access_keys = self._branch_permission_exceptions("except_access_keys", except_access_keys)
         headers = self.default_headers
         if multiple_permissions:
             headers = self.bulk_headers
@@ -3074,7 +3395,7 @@ class Bitbucket(BitbucketBase):
         The authenticated user must have REPO_ADMIN permission or higher to call this resource.
 
         :param project_key:
-        :param repository_slug:
+        :param repository_slug: OPTIONAL: None for a project branch permission
         :param permission_id:
         :return:
         """
@@ -3087,20 +3408,20 @@ class Bitbucket(BitbucketBase):
         The authenticated user must have REPO_ADMIN permission or higher to call this resource.
 
         :param project_key:
-        :param repository_slug:
+        :param repository_slug: OPTIONAL: None for a project branch permission
         :param permission_id:
-        :return:
+        :return: the restriction
         """
         url = self._url_branches_permissions(project_key, permission_id, repository_slug)
-        return self._get_paged(url)
+        return self.get(url)
 
-    def all_branches_permissions(self, project_key, permission_id, repository_slug=None):
+    def all_branches_permissions(self, project_key, permission_id=None, repository_slug=None):
         """
-        Get branches permissions from a given repo
+        Get all branch permissions of a repository, or of a project when repository_slug is None.
         :param project_key:
-        :param permission_id
-        :param repository_slug:
-        :return:
+        :param permission_id: OPTIONAL: id of a single restriction; None lists every restriction
+        :param repository_slug: OPTIONAL: None for the project branch permissions
+        :return: generator over the restrictions, following all pages
         """
         url = self._url_branches_permissions(project_key, permission_id, repository_slug)
         return self._get_paged(url)
@@ -3184,11 +3505,34 @@ class Bitbucket(BitbucketBase):
         return self.delete(self._url_branching_model(project_key, repository_slug))
 
     def _url_file(self, project_key, repository_slug, filename):
-        return f"{self._url_repo(project_key, repository_slug)}/browse/{filename}"
+        return f"{self._url_repo(project_key, repository_slug)}/browse/{quote(filename or '', safe='/')}"
+
+    def _put_file(
+        self,
+        project_key,
+        repository_slug,
+        filename,
+        content,
+        message,
+        branch,
+        source_commit_id=None,
+        source_branch=None,
+    ):
+        url = self._url_file(project_key, repository_slug, filename)
+        data = {"content": content, "message": message, "branch": branch}
+        if source_commit_id is not None:
+            data["sourceCommitId"] = source_commit_id
+        if source_branch is not None:
+            data["sourceBranch"] = source_branch
+        return self.put(url, files=data, headers={"Accept": "application/json"})
 
     def upload_file(self, project_key, repository_slug, content, message, branch, filename):
         """
         Upload new file for given branch.
+        The commit author is the authenticated user, who must have an e-mail address.
+        Project and repository HTTP access tokens have no user, so Bitbucket rejects the
+        edit ("the author must have an e-mail address", or a 500 on some 7.x/8.x versions).
+        Use a personal access token or user credentials. See BSERV-14425.
         :param project_key:
         :param repository_slug:
         :param content:
@@ -3197,9 +3541,7 @@ class Bitbucket(BitbucketBase):
         :param filename
         :return:
         """
-        url = self._url_file(project_key, repository_slug, filename)
-        data = {"content": content, "message": message, "branch": branch}
-        return self.put(url, files=data, headers={"Accept": "application/json"})
+        return self._put_file(project_key, repository_slug, filename, content, message, branch)
 
     def update_file(
         self,
@@ -3213,6 +3555,8 @@ class Bitbucket(BitbucketBase):
     ):
         """
         Update existing file for given branch.
+        The commit author is the authenticated user, who must have an e-mail address;
+        project and repository HTTP access tokens cannot edit files (see upload_file).
         :param project_key:
         :param repository_slug:
         :param content:
@@ -3222,15 +3566,68 @@ class Bitbucket(BitbucketBase):
         :param source_commit_id:
         :return:
         """
-        url = self._url_file(project_key, repository_slug, filename)
-        data = {
-            "content": content,
-            "message": message,
-            "branch": branch,
-            "sourceCommitId": source_commit_id,
-        }
-        return self.put(url, files=data, headers={"Accept": "application/json"})
+        return self._put_file(
+            project_key,
+            repository_slug,
+            filename,
+            content,
+            message,
+            branch,
+            source_commit_id=source_commit_id,
+        )
 
+    def set_file(
+        self,
+        project_key,
+        repository_slug,
+        path,
+        content,
+        *,
+        branch,
+        message,
+        source_commit_id=None,
+        source_branch=None,
+    ):
+        """
+        Create or update a file by committing its new content to a branch.
+        The authenticated user must have REPO_WRITE permission for the specified repository to call this resource.
+        The commit author is the authenticated user, who must have an e-mail address;
+        project and repository HTTP access tokens cannot edit files (see upload_file).
+        :param project_key:
+        :param repository_slug:
+        :param path: path of the file inside the repository
+        :param content: the new content as str, bytes or a binary file-like object
+        :param branch: the branch to commit to
+        :param message: the commit message
+        :param source_commit_id: OPTIONAL: the commit ID the edit is based on (required when updating a file)
+        :param source_branch: OPTIONAL: the branch to start from when branch does not exist yet
+        :return: the created commit
+        :raises ApiConflictError: on 409, e.g. when source_commit_id is stale
+        """
+        try:
+            return self._put_file(
+                project_key,
+                repository_slug,
+                path,
+                content,
+                message,
+                branch,
+                source_commit_id=source_commit_id,
+                source_branch=source_branch,
+            )
+        except HTTPError as e:
+            if e.response is not None and e.response.status_code == 409:
+                raise ApiConflictError(
+                    f"Conflict committing '{path}' to branch '{branch}': the sourceCommitId "
+                    f"'{source_commit_id}' is stale or the file already exists ({e})",
+                    reason=e,
+                ) from e
+            raise
+
+    @deprecated(
+        version="2.0.2",
+        reason="Use atlassian.bitbucket.cloud instead of atlassian.bitbucket",
+    )
     def search_code(self, team, search_query, page=1, limit=10):
         """
         Search repositories for matching code

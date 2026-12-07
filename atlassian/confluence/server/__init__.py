@@ -144,24 +144,10 @@ class Server(ConfluenceServerBase):
             allow_redirects=allow_redirects,
         )
 
-    @staticmethod
-    def _create_body(body, representation):
-        if representation not in [
-            "atlas_doc_format",
-            "editor",
-            "export_view",
-            "view",
-            "storage",
-            "wiki",
-        ]:
-            raise ValueError("Wrong value for representation, it should be either wiki or storage")
-
-        return {representation: {"value": body, "representation": representation}}
-
     # Content Management
     def get_content(self, content_id, **kwargs):
         """Get content by ID."""
-        return self.get(f"content/{content_id}", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}", **kwargs)
 
     def get_content_by_type(self, content_type, **kwargs):
         """Get content by type (page, blogpost, etc.)."""
@@ -181,19 +167,19 @@ class Server(ConfluenceServerBase):
 
     def get_content_children(self, content_id, **kwargs):
         """Get child content."""
-        return self.get(f"content/{content_id}/child", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/child", **kwargs)
 
     def get_content_descendants(self, content_id, **kwargs):
         """Get descendant content."""
-        return self.get(f"content/{content_id}/descendant", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/descendant", **kwargs)
 
     def get_descendant_pages(self, content_id, **kwargs):
         """Get all descendant pages of a content item."""
-        return self.get(f"content/{content_id}/descendant/page", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/descendant/page", **kwargs)
 
     def get_content_ancestors(self, content_id, **kwargs):
         """Get ancestor content."""
-        return self.get(f"content/{content_id}/ancestor", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/ancestor", **kwargs)
 
     def get_content_by_title(self, space_key, title, **kwargs):
         """Get content by title and space key."""
@@ -201,11 +187,21 @@ class Server(ConfluenceServerBase):
 
     def get_content_by_id(self, content_id, **kwargs):
         """Get content by ID with expand options."""
-        return self.get(f"content/{content_id}", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}", **kwargs)
 
     def get_all_pages_from_space(self, space_key, **kwargs):
-        """Get all pages from space."""
-        return self._get_paged("content", params={"spaceKey": space_key, "type": "page", **kwargs})
+        """
+        Get all pages from space.
+
+        :param space_key: The space key to fetch pages from.
+        :param content_type: OPTIONAL: The content type to return ('page', 'blogpost'). Default: page.
+        :param kwargs: OPTIONAL: Other query parameters, such as start, limit, status and expand.
+                                 Parameters set to None are not sent.
+        :return: Generator yielding pages one by one, following pagination.
+        """
+        params = {"spaceKey": space_key, "type": kwargs.pop("content_type", None) or "page"}
+        params.update({key: value for key, value in kwargs.items() if value is not None})
+        return self._get_paged("content", params=params)
 
     def get_all_blog_posts_from_space(self, space_key, **kwargs):
         """Get all blog posts from space."""
@@ -450,7 +446,7 @@ class Server(ConfluenceServerBase):
         :return:
         """
         if self.cloud:
-            return self.get(f"content/{page_id}/child/page", **kwargs)
+            return self._get_with_query_kwargs(f"content/{page_id}/child/page", **kwargs)
         return self.get_page_child_by_type(page_id=page_id, type="page")
 
     def get_page_id(self, space, title, type="page"):
@@ -1421,10 +1417,11 @@ class Server(ConfluenceServerBase):
             try:
                 # Confluence Server doesn't support PUT on the child/attachment endpoint.
                 # We need to check if the attachment exists first, then create or update accordingly.
-                # GET existing attachment to check if it exists
+                # GET existing attachment to check if it exists. Filter by name: the
+                # unfiltered list is paginated (50 per page by default) and may miss it.
                 existing_attachment = None
                 try:
-                    attachments = self.get(path=path, headers=headers)
+                    attachments = self.get(path=path, headers=headers, params={"filename": name})
                     if "results" in attachments:
                         for attachment in attachments["results"]:
                             if attachment.get("title") == name:
@@ -1816,12 +1813,12 @@ class Server(ConfluenceServerBase):
         try:
             response = self.delete(path=url, params=params)
         except HTTPError as e:
-            if e.response.status_code == 403:
+            if e.response is not None and e.response.status_code == 403:
                 raise ApiPermissionError(
                     "The user has view permission, " "but no edit permission to the content",
                     reason=e,
                 )
-            if e.response.status_code == 404:
+            if e.response is not None and e.response.status_code == 404:
                 # Raise ApiError as the documented reason is ambiguous
                 raise ApiError(
                     "The content or label doesn't exist, "
@@ -2692,7 +2689,7 @@ class Server(ConfluenceServerBase):
 
     def get_spaces(self, **kwargs):
         """Get all spaces."""
-        return self.get("space", **kwargs)
+        return self._get_with_query_kwargs("space", **kwargs)
 
     def get_space(self, space_key, expand=None, params=None, **kwargs):
         """
@@ -2840,7 +2837,7 @@ class Server(ConfluenceServerBase):
 
     def get_space_settings(self, space_key, **kwargs):
         """Get space settings."""
-        return self.get(f"space/{space_key}/settings", **kwargs)
+        return self._get_with_query_kwargs(f"space/{space_key}/settings", **kwargs)
 
     # User Management
     def get_user_details_by_username(self, username, expand=None):
@@ -2938,7 +2935,7 @@ class Server(ConfluenceServerBase):
 
     def get_users(self, **kwargs):
         """Get all users."""
-        return self.get("user", **kwargs)
+        return self._get_with_query_kwargs("user", **kwargs)
 
     def get_user(self, username, **kwargs):
         """Get user by username."""
@@ -2946,7 +2943,7 @@ class Server(ConfluenceServerBase):
 
     def get_current_user(self, **kwargs):
         """Get current user."""
-        return self.get("user/current", **kwargs)
+        return self._get_with_query_kwargs("user/current", **kwargs)
 
     def get_user_by_key(self, user_key, **kwargs):
         """Get user by key."""
@@ -2955,7 +2952,7 @@ class Server(ConfluenceServerBase):
     # Group Management
     def get_groups(self, **kwargs):
         """Get all groups."""
-        return self.get("group", **kwargs)
+        return self._get_with_query_kwargs("group", **kwargs)
 
     def get_group(self, group_name, **kwargs):
         """Get group by name."""
@@ -3005,11 +3002,11 @@ class Server(ConfluenceServerBase):
     # Label Management
     def get_labels(self, **kwargs):
         """Get all labels."""
-        return self.get("label", **kwargs)
+        return self._get_with_query_kwargs("label", **kwargs)
 
     def get_content_labels(self, content_id, **kwargs):
         """Get content labels."""
-        return self.get(f"content/{content_id}/label", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/label", **kwargs)
 
     def add_content_labels(self, content_id, data, **kwargs):
         """Add labels to content."""
@@ -3030,11 +3027,11 @@ class Server(ConfluenceServerBase):
     # Attachment Management
     def get_attachments(self, content_id, **kwargs):
         """Get content attachments."""
-        return self.get(f"content/{content_id}/child/attachment", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/child/attachment", **kwargs)
 
     def get_attachment(self, attachment_id, **kwargs):
         """Get attachment by ID."""
-        return self.get(f"content/{attachment_id}", **kwargs)
+        return self._get_with_query_kwargs(f"content/{attachment_id}", **kwargs)
 
     def create_attachment(self, content_id, data, **kwargs):
         """Create new attachment."""
@@ -3063,16 +3060,16 @@ class Server(ConfluenceServerBase):
 
     def download_attachment(self, attachment_id, **kwargs):
         """Download attachment."""
-        return self.get(f"content/{attachment_id}/download", **kwargs)
+        return self._get_with_query_kwargs(f"content/{attachment_id}/download", **kwargs)
 
     # Comment Management
     def get_comments(self, content_id, **kwargs):
         """Get content comments."""
-        return self.get(f"content/{content_id}/child/comment", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/child/comment", **kwargs)
 
     def get_comment(self, comment_id, **kwargs):
         """Get comment by ID."""
-        return self.get(f"content/{comment_id}", **kwargs)
+        return self._get_with_query_kwargs(f"content/{comment_id}", **kwargs)
 
     def create_comment(self, content_id, data, **kwargs):
         """Create new comment."""
@@ -3098,11 +3095,11 @@ class Server(ConfluenceServerBase):
     # Page Properties
     def get_content_properties(self, content_id, **kwargs):
         """Get content properties."""
-        return self.get(f"content/{content_id}/property", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/property", **kwargs)
 
     def get_content_property(self, content_id, property_key, **kwargs):
         """Get content property by key."""
-        return self.get(f"content/{content_id}/property/{property_key}", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/property/{property_key}", **kwargs)
 
     def create_content_property(self, content_id, data, **kwargs):
         """Create new content property."""
@@ -3407,11 +3404,11 @@ class Server(ConfluenceServerBase):
 
     def get_templates(self, **kwargs):
         """Get all templates."""
-        return self.get("template", **kwargs)
+        return self._get_with_query_kwargs("template", **kwargs)
 
     def get_template(self, template_id, **kwargs):
         """Get template by ID."""
-        return self.get(f"template/{template_id}", **kwargs)
+        return self._get_with_query_kwargs(f"template/{template_id}", **kwargs)
 
     # Draft Management
     def get_draft_content(self, content_id, **kwargs):
@@ -3497,11 +3494,11 @@ class Server(ConfluenceServerBase):
     # Export
     def export_content(self, content_id, **kwargs):
         """Export content."""
-        return self.get(f"content/{content_id}/export", **kwargs)
+        return self._get_with_query_kwargs(f"content/{content_id}/export", **kwargs)
 
     def export_space(self, space_key, **kwargs):
         """Export space."""
-        return self.get(f"space/{space_key}/export", **kwargs)
+        return self._get_with_query_kwargs(f"space/{space_key}/export", **kwargs)
 
     # Group Management (Admin only)
     def get_all_groups(self, start=0, limit=1000):
@@ -3810,9 +3807,10 @@ class Server(ConfluenceServerBase):
             parsed_html = BeautifulSoup(response.text, "html.parser")
             # Getting the poll URL to get the export progress status
             try:
-                poll_url = cast(
-                    "str", parsed_html.find("meta", {"name": "ajs-pollURI"}).get("content")
-                )  # type: ignore[union-attr]
+                poll_tag = parsed_html.find("meta", {"name": "ajs-pollURI"})
+                if poll_tag is None:
+                    raise ValueError("poll URL meta tag not found in export response")
+                poll_url = cast("str", poll_tag.get("content"))
             except Exception as e:
                 raise ApiError("Problems with getting the poll_url for get_space_export method :", reason=e)
             running_task = True
@@ -3822,10 +3820,11 @@ class Server(ConfluenceServerBase):
                     progress_response = self.get(progress_url, absolute=True) or {}
                     log.info(f"Space {space_key} export status: {progress_response.get('message', 'None')}")
                     if progress_response and progress_response.get("complete"):
-                        parsed_html = BeautifulSoup(progress_response.get("message"), "html.parser")
-                        download_url = cast(
-                            "str", parsed_html.find("a", {"class": "space-export-download-path"}).get("href")
-                        )  # type: ignore
+                        parsed_html = BeautifulSoup(progress_response.get("message") or "", "html.parser")
+                        download_tag = parsed_html.find("a", {"class": "space-export-download-path"})
+                        if download_tag is None:
+                            raise ValueError("download link not found in export completion message")
+                        download_url = cast("str", download_tag.get("href"))
                         return urljoin(ui_base_url + "/", download_url)
                     time.sleep(30)
                 except Exception as e:
@@ -3906,11 +3905,11 @@ class Server(ConfluenceServerBase):
 
     def get_metadata(self, **kwargs):
         """Get API metadata."""
-        return self.get("metadata", **kwargs)
+        return self._get_with_query_kwargs("metadata", **kwargs)
 
     def get_health(self, **kwargs):
         """Get API health status."""
-        return self.get("health", **kwargs)
+        return self._get_with_query_kwargs("health", **kwargs)
 
     def health_check(self):
         """
@@ -3935,7 +3934,7 @@ class Server(ConfluenceServerBase):
 
     def get_reindex_progress(self, **kwargs):
         """Get reindex progress."""
-        return self.get("reindex", **kwargs)
+        return self._get_with_query_kwargs("reindex", **kwargs)
 
     def reindex_get_status(self):
         """
@@ -4502,7 +4501,7 @@ class Server(ConfluenceServerBase):
         """
         Get space permissions.
         """
-        return self.get(f"space/{space_key}/permission", **kwargs)
+        return self._get_with_query_kwargs(f"space/{space_key}/permission", **kwargs)
 
     def get_subtree_of_content_ids(self, page_id):
         """
@@ -4691,4 +4690,14 @@ class Server(ConfluenceServerBase):
         if self.cloud:
             raise ApiNotAcceptable("Confluence Cloud does not provide license details through this API")
         url = "rest/license/1.0/license/maxUsers"
+        return self.get(url)
+
+    def get_server_info(self):
+        """
+        Returns general information about the current Confluence server.
+        """
+        if self.cloud:
+            url = "rest/api/settings/systemInfo"
+        else:
+            url = "rest/api/server-information"
         return self.get(url)

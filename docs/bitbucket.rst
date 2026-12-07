@@ -266,11 +266,19 @@ Manage repositories
     # Delete a repository (DANGER!)
     bitbucket.delete_repo(project_key, repository_slug)
 
+    # Bitbucket Server/Data Center: watch or stop watching a repository
+    bitbucket.watch_repo(project_key, repository_slug)
+    bitbucket.unwatch_repo(project_key, repository_slug)
+
     # Fork repo inside same project
-    fork_repository(project_key, repository_slug, new_repository_slug)
+    bitbucket.fork_repository(project_key, repository_slug, new_repository_slug)
 
     # Fork repo to new project
-    fork_repository_new_project(project_key, repository_slug, new_project_key, new_repository_slug)
+    bitbucket.fork_repository_new_project(project_key, repository_slug, new_project_key, new_repository_slug)
+
+    # Both work with Bitbucket(..., cloud=True): pass the workspace as project_key;
+    # new_project_key is a project in that workspace.
+    bitbucket.fork_repository_new_project(workspace, repository_slug, new_project_key, new_repository_slug)
 
 Manage Code Insights
 --------------------
@@ -349,9 +357,18 @@ Manage code
     # Get branches from repo
     bitbucket.get_branches(project, repository, filter='', limit=99999, details=True, boost_matches=False)
 
+    # The same call works with Bitbucket(..., cloud=True): pass the workspace as project.
+    # It returns Cloud branch objects; Cloud(...).workspaces.get(...).repositories.get(...).branches.each()
+    # is the object-oriented equivalent.
+    bitbucket.get_branches(workspace, repository, filter='feature', order_by='ALPHABETICAL')
+
     # Creates a branch using the information provided in the request.
     # The authenticated user must have REPO_WRITE permission for the context repository to call this resource.
     bitbucket.create_branch(project_key, repository, name, start_point, message)
+
+    # On Bitbucket(..., cloud=True) pass the workspace as project_key and a commit hash as start_point.
+    # The Cloud object model equivalent returns a Branch object:
+    branch = repository.branches.create("feature/x", commit_hash)
 
     # Delete branch from related repo
     bitbucket.delete_branch(project, repository, name, end_point=None)
@@ -374,6 +391,10 @@ Manage code
     # Reply to a comment of a pull request
     bitbucket.add_pull_request_comment(project, repository, pull_request_id, text, parent_id=None)
 
+    # Bitbucket Cloud (cloud=True): the same call sends {"content": {"raw": text}}
+    bitbucket = Bitbucket(url="https://api.bitbucket.org", username=username, password=app_password, cloud=True)
+    bitbucket.add_pull_request_comment(workspace, repository, pull_request_id, text)
+
     # Get required reviewers for PR creation
     bitbucket.get_required_reviewers_for_pull_request(source_project, source_repo, dest_project, dest_repo, source_branch, dest_branch)
 
@@ -388,6 +409,10 @@ Manage code
 
     # Create a new pull request between two branches with required reviewers.
     bitbucket.open_pull_request(source_project, source_repo, dest_project, dest_repo, source_branch, destination_branch, title, description, include_required_reviewers=True)
+
+    # Edit title, description, reviewers or target branch of a pull request (Server/Data Center).
+    # Omitted fields keep their current value; the current version is fetched unless given.
+    bitbucket.edit_pull_request(project, repository, pull_request_id, title="New title", reviewers=['name1', 'name2'], destination_branch='develop')
 
     # Delete a pull request
     bitbucket.delete_pull_request(project, repository, pull_request_id, pull_request_version)
@@ -410,18 +435,44 @@ Manage code
     # Get diff
     bitbucket.get_diff(project, repository, path, hash_oldest, hash_newest)
 
-    # Get commit list from repo
+    # Get commit list from repo; limit caps the total number of returned commits
     bitbucket.get_commits(project, repository, hash_oldest, hash_newest, limit=99999)
 
     # Get change log between 2 refs
     bitbucket.get_changelog(project, repository, ref_from, ref_to, limit=99999)
 
-    # Get raw content of the file from repo
-    bitbucket.get_content_of_file(project, repository, filename, at=None, markup=None)
+    # Get raw content of the file from repo. Returns bytes exactly as stored (not base64-encoded):
+    # decode them to get the text, e.g. the original YAML of a config file.
+    content = bitbucket.get_content_of_file(project, repository, filename, at=None, markup=None)
+    text = content.decode("utf-8")
     """
         Retrieve the raw content for a file path at a specified revision.
         The authenticated user must have REPO_READ permission for the specified repository to call this resource.
     """
+
+    # Bitbucket Server/Data Center: browse a directory or a file (all pages are followed)
+    # Returns {"type": "DIRECTORY" | "FILE", "entries": [...], "lines": [...]}
+    listing = bitbucket.browse(project, repository, path="src", at="refs/heads/master")
+    for entry in listing["entries"]:
+        print(entry["type"], entry["path"]["toString"])
+
+    # Get the text content of a file; raises ApiNotFoundError for a missing path
+    # and ApiValueError when the path is a directory
+    text = bitbucket.get_file(project, repository, "src/app.py", at="master")
+
+    # Create or update a file with a commit on the given branch. content may be str, bytes or a binary file.
+    # Raises ApiConflictError (409) when source_commit_id is stale.
+    # The commit author is the authenticated user and needs an e-mail address: project and repository
+    # HTTP access tokens have no user and cannot edit files; use a personal access token instead.
+    commit = bitbucket.set_file(project, repository, "src/app.py", text, branch="master",
+                                message="Update app", source_commit_id=last_commit_id)
+
+    # Get commit comments (generator over all pages)
+    for comment in bitbucket.get_commit_comments(project, repository, commit_id):
+        print(comment["text"])
+
+    # Add a comment to a commit
+    bitbucket.add_commit_comment(project, repository, commit_id, "Looks good")
 
 Branch permissions
 ------------------
@@ -430,6 +481,34 @@ Branch permissions
 
     # Set branches permissions
     bitbucket.set_branches_permissions(project_key, multiple_permissions=False, matcher_type=None, matcher_value=None, permission_type=None, repository_slug=None, except_users=[], except_groups=[], except_access_keys=[], start=0, limit=25)
+
+    # Prevent deletion of master for everyone except the listed users, groups and access keys.
+    # except_users: list of user names (slugs), except_groups: list of group names,
+    # except_access_keys: list of SSH access key ids (int). Each must be a list, not a bare string.
+    bitbucket.set_branches_permissions(
+        "PROJECT_KEY",
+        matcher_type="branch",
+        matcher_value="master",
+        permission_type="no-deletes",
+        repository_slug="repository_slug",
+        except_users=["jsmith", "admin"],
+        except_groups=["release-managers"],
+        except_access_keys=[123],
+    )
+
+    # Project branch permissions: leave repository_slug as None. They apply to every repository
+    # in the project (Bitbucket Server/Data Center; Bitbucket Cloud has no API for them).
+    bitbucket.set_branches_permissions(
+        "PROJECT_KEY",
+        matcher_type="branch",
+        matcher_value="master",
+        permission_type="no-deletes",
+        except_groups=["release-managers"],
+    )
+
+    # List all branch permissions of a project (or of a repository with repository_slug=...)
+    for restriction in bitbucket.all_branches_permissions("PROJECT_KEY"):
+        print(restriction["id"], restriction["type"], restriction["matcher"]["displayId"])
 
     # Delete a single branch permission by permission id
     bitbucket.delete_branch_permission(project_key, permission_id, repository_slug=None)
@@ -449,7 +528,12 @@ Pull Request management
     bitbucket.is_pull_request_can_be_merged(project_key, repository, pr_id)
 
     # Merge pull request
-    bitbucket.merge_pull_request(project_key, repository, pr_id, pr_version)
+    bitbucket.merge_pull_request(project_key, repository, pr_id, merge_message, pr_version=pr_version)
+
+    # Merge and delete the source branch. On Server/Data Center the branch is deleted after the merge,
+    # at the merged commit; a branch that received new commits meanwhile is kept.
+    bitbucket.merge_pull_request(project_key, repository, pr_id, merge_message, close_source_branch=True,
+                                 pr_version=pr_version)
 
     # Reopen pull request
     bitbucket.reopen_pull_request(project_key, repository, pr_id, pr_version)
@@ -463,50 +547,75 @@ Pull Request management
     # Get blocker comments for a pull request
     bitbucket.search_pull_request_blocker_comment(project_key, repository, pr_id)
 
-Conditions-Reviewers management
--------------------------------
+    # Add a task to a pull request (Bitbucket Server / Data Center 7.2+).
+    # The text is markdown, so line breaks are kept. parent_id attaches the task to a comment.
+    task = bitbucket.add_pull_request_task(project_key, repository, pr_id, "line1\nline2\nline3", parent_id=None)
+
+    # Resolve or reopen a pull request task
+    bitbucket.set_pull_request_task_state(project_key, repository, pr_id, task["id"], "RESOLVED", task["version"])
+
+    # Legacy tasks API, deprecated since 7.2: line breaks are not shown
+    bitbucket.add_task(comment_id, "Task text")
+
+Default reviewers
+-----------------
+
+On Bitbucket Server/Data Center, default reviewers are configured as
+**conditions**: pull requests from a source branch matcher to a target branch
+matcher get the listed reviewers, and the condition can require a number of
+approvals. Conditions exist on a project (inherited by its repositories) and on
+a single repository. The methods below wrap
+``rest/default-reviewers/1.0`` and are therefore named after conditions.
+Bitbucket Cloud uses a flat list of reviewers instead, see the Cloud example
+at the end of this section.
+
+A condition looks like this. Matcher types are ``ANY_REF``, ``BRANCH``,
+``PATTERN`` and ``MODEL_BRANCH``/``MODEL_CATEGORY`` (branching model);
+reviewers are user ids:
 
 .. code-block:: python
 
-    # Get all project conditions with reviewers list for specific project
+    condition = {
+        "sourceMatcher": {"id": "any", "type": {"id": "ANY_REF"}},
+        "targetMatcher": {"id": "refs/heads/master", "type": {"id": "BRANCH"}},
+        "reviewers": [{"id": 12}, {"id": 34}],
+        "requiredApprovals": 1,
+    }
+
+.. code-block:: python
+
+    # Project conditions: apply to every repository of the project
     bitbucket.get_project_conditions(project_key)
-
-    # Get a project condition with reviewers list for specific project
     bitbucket.get_project_condition(project_key, id_condition)
+    created = bitbucket.create_project_condition(project_key, condition)
+    bitbucket.update_project_condition(project_key, condition, created["id"])
+    bitbucket.delete_project_condition(project_key, created["id"])
 
-    # Create project condition with reviewers for specific project
-    # :example condition: '{"sourceMatcher":{"id":"any","type":{"id":"ANY_REF"}},"targetMatcher":{"id":"refs/heads/master","type":{"id":"BRANCH"}},"reviewers":[{"id": 12}],"requiredApprovals":"0"}'
-    bitbucket.create_project_condition(project_key, condition)
-
-    # Update a project condition with reviewers for specific project
-    # :example condition: '{"sourceMatcher":{"id":"any","type":{"id":"ANY_REF"}},"targetMatcher":{"id":"refs/heads/master","type":{"id":"BRANCH"}},"reviewers":[{"id": 12}],"requiredApprovals":"0"}'
-    bitbucket.update_project_condition(project_key, condition, id_condition)
-
-    # Delete a project condition for specific project
-    bitbucket.delete_project_condition(project_key, id_condition)
-
-    # Get all repository conditions with reviewers list for specific repository in project
-    bitbucket.get_repo_conditions(project_key, repo_key)
-
-    # Get repository conditions with reviewers list only only conditions type PROJECT for specific repository in project
-    bitbucket.get_repo_project_conditions(project_key, repo_key)
-
-    # Get repository conditions with reviewers list only conditions type REPOSITORY for specific repository in project
-    bitbucket.get_repo_repo_conditions(project_key, repo_key)
-
-    # Get a project condition with reviewers list for specific repository in project
+    # Repository conditions
+    bitbucket.get_repo_conditions(project_key, repo_key)          # inherited project conditions + own conditions
+    bitbucket.get_repo_project_conditions(project_key, repo_key)  # only the inherited project conditions
+    bitbucket.get_repo_repo_conditions(project_key, repo_key)     # only the repository's own conditions
     bitbucket.get_repo_condition(project_key, repo_key, id_condition)
+    created = bitbucket.create_repo_condition(project_key, repo_key, condition)
+    bitbucket.update_repo_condition(project_key, repo_key, condition, created["id"])
+    bitbucket.delete_repo_condition(project_key, repo_key, created["id"])
 
-    # Create project condition with reviewers for specific repository in project
-    # :example condition: '{"sourceMatcher":{"id":"any","type":{"id":"ANY_REF"}},"targetMatcher":{"id":"refs/heads/master","type":{"id":"BRANCH"}},"reviewers":[{"id": 12}],"requiredApprovals":"0"}'
-    bitbucket.create_repo_condition(project_key, repo_key, condition)
+    # Default reviewers Bitbucket would add to a pull request between two branches
+    reviewers = bitbucket.get_required_reviewers_for_pull_request(
+        source_project, source_repo, dest_project, dest_repo,
+        "refs/heads/feature/x", "refs/heads/master",
+    )
+    print([reviewer["name"] for reviewer in reviewers])
 
-    # Update a project condition with reviewers for specific repository in project
-    # :example condition: '{"sourceMatcher":{"id":"any","type":{"id":"ANY_REF"}},"targetMatcher":{"id":"refs/heads/master","type":{"id":"BRANCH"}},"reviewers":[{"id": 12}],"requiredApprovals":"0"}'
-    bitbucket.update_repo_condition(project_key, repo_key, condition, id_condition)
+On Bitbucket Cloud, use the repository object model:
 
-    # Delete a project condition for specific repository in project
-    bitbucket.delete_repo_condition(project_key, repo_key, id_condition)
+.. code-block:: python
+
+    repository = cloud.repositories.get(workspace, repository_slug)
+    repository.default_reviewers.add(account_id)
+    for reviewer in repository.default_reviewers.each():
+        print(reviewer.display_name)
+    repository.default_reviewers.get(account_id).delete()
 
 For Bitbucket Server/Data Center, administrators can inspect cluster node
 information with the legacy client:
@@ -609,6 +718,57 @@ the use case.
     # List directory entries at a branch, tag, or commit SHA
     source_entries = repository.get_source_directory("main", "src")["values"]
 
+    # List branches and tags together; branches come back as Branch objects, tags as Tag objects
+    for ref in repository.refs.each(sort="-target.date"):
+        print(type(ref).__name__, ref.name, ref.hash)
+
+    # Single refs are read, checked and created through branches or tags
+    repository.branches.get("main")
+    repository.tags.create("v1.0.0", commit_hash)
+
+    # List pull requests. Bitbucket returns only open ones unless state is given;
+    # a list of q conditions is combined with OR.
+    for pull_request in repository.pullrequests.each(state=["OPEN", "MERGED", "DECLINED"]):
+        print(pull_request.id, pull_request.title)
+    repository.pullrequests.each(q=['author.nickname="alice"', 'author.nickname="bob"'], state="MERGED")
+
+    # Check a pull request for Git conflicts and other merge blockers
+    pull_request = repository.pullrequests.get(pull_request_id)
+    if pull_request.has_conflict:
+        for conflict in pull_request.conflicts():
+            print(conflict["path"], conflict["scenario"])
+    blocking = [check["type"] for check in pull_request.mergeability_checks() if check["blocking"]]
+
+    # Commit text or binary files, optionally deleting others, and get the new commit hash
+    commit_hash = repository.commit_files(
+        {"newfile.txt": "Contents of the new file", "img/logo.png": open("logo.png", "rb")},
+        message="ABC-123 doing stuff",
+        branch="feature/abc-123",
+        author="Jane Doe <jane@example.com>",
+        delete=["old.txt"],
+    )
+
+    # Fork the repository into a workspace and project, and list its forks
+    fork = repository.fork(name="my-fork", workspace="other-workspace", project_key="PRJ", is_private=True)
+    for fork in repository.each_fork():
+        print(fork.name)
+
+    # Configure merge checks and merge conditions of a branch (the branch permission dialog).
+    # None leaves a check unchanged, False/0 removes it, True or a count adds or updates it.
+    repository.branch_restrictions.set_merge_checks(
+        branch_pattern="main",
+        approvals=2,
+        default_reviewer_approvals=1,
+        no_changes_requested=True,
+        tasks_completed=True,
+        passing_builds=1,
+        reset_changes_requested_on_change=True,
+        auto_merge_when_builds_pass=False,
+    )
+
+    # Any restriction kind from BranchRestrictions.KINDS can also be created directly
+    repository.branch_restrictions.create("require_commits_behind", branch_pattern="main", value=10)
+
     # Get a list of deployment environments from a repository
     repository.deployment_environments.each()
 
@@ -636,11 +796,34 @@ the use case.
     # Delete deployment environment variable
     updated_deployment_environment_variable.delete()
 
+    # Repository permissions of users and groups. permission is one of "read", "write" or "admin".
+    # Users are identified by Atlassian account ID ("557058:...") or account UUID ("{...}").
+    # Only repository admins may change permissions, and Bitbucket documents app passwords as the only
+    # authentication for these calls. The user must be a workspace member and not the workspace owner.
+
+    # List and read user permissions
+    for user_permission in repository.user_permissions.each():
+        print(user_permission.user.display_name, user_permission.permission)
+    user_permission = repository.user_permissions.get(account_id)
+
+    # Add or change the permission of a user
+    repository.user_permissions.grant(account_id, "write")
+    user_permission.update("admin")
+
+    # Remove the explicit permission of a user
+    repository.user_permissions.revoke(account_id)
+    user_permission.delete()
+
     # Get a list of group permissions from a repository
     repository.group_permissions.each()
 
     # Get a single group permission from a repository by group slug
-    repository.group_permissions.get(group_slug)
+    group_permission = repository.group_permissions.get(group_slug)
+
+    # Add, change or remove the permission of a group
+    repository.group_permissions.grant(group_slug, "write")
+    group_permission.update("read")
+    repository.group_permissions.revoke(group_slug)
 
     # Get a list of repository variables from a repository
     repository.repository_variables.each()
@@ -722,6 +905,9 @@ Pipelines management
         # Get Pipelines results for repository, newest first
         r.pipelines.each(sort="-created_on")
 
+        # Get the Pipelines of the master branch, newest first
+        r.pipelines.each(ref_name="master", sort="-created_on")
+
         # Trigger default Pipeline on the latest revision of the master branch
         r.pipelines.trigger()
 
@@ -733,6 +919,9 @@ Pipelines management
 
         # Trigger specific Pipeline on a specific revision of the master branch
         r.pipelines.trigger(commit="<40-char hash>", pattern="style-check")
+
+        # Trigger the tag Pipeline "release-*" on the latest revision of the master branch
+        r.pipelines.trigger(type="tags", pattern="release-*")
 
         # Trigger specific Pipeline of the master branch with specific variables
         r.pipelines.trigger(pattern="style-check", variables=[{ "key": "var-name", "value": "var-value" }])

@@ -55,7 +55,7 @@ class Refs(BitbucketCloudBase):
         if pagelen is not None:
             params["pagelen"] = pagelen
         for ref in self._get_paged(None, trailing=True, params=params):
-            yield self._get_object(super(Refs, self).get(ref.get("name")))
+            yield self._get_object(ref)
 
         return
 
@@ -111,6 +111,34 @@ class Tags(Refs):
         return Tag(data, **self._new_session_args)
 
 
+class RepositoryRefs(Refs):
+    """
+    BitBucket Cloud refs endpoint: the branches and tags of a repository in one list.
+
+    Branches are returned as Branch objects and tags as Tag objects. Use ``branches``
+    or ``tags`` of the repository to get, check or create a single ref.
+
+    See https://developer.atlassian.com/cloud/bitbucket/rest/api-group-refs/#api-repositories-workspace-repo-slug-refs-get
+    """
+
+    def _get_object(self, data):
+        if data.get("type") == "tag":
+            return Tag(data, **self._new_session_args)
+        return Branch(data, **self._new_session_args)
+
+    def create(self, name, commit):
+        """Not available on the refs endpoint; use ``repository.branches.create`` or ``repository.tags.create``."""
+        raise NotImplementedError("Create refs with repository.branches.create() or repository.tags.create()")
+
+    def get(self, name):
+        """Not available on the refs endpoint; use ``repository.branches.get`` or ``repository.tags.get``."""
+        raise NotImplementedError("Get a ref with repository.branches.get() or repository.tags.get()")
+
+    def exists(self, name):
+        """Not available on the refs endpoint; use ``repository.branches.exists`` or ``repository.tags.exists``."""
+        raise NotImplementedError("Check a ref with repository.branches.exists() or repository.tags.exists()")
+
+
 class Ref(BitbucketCloudBase):
     """
     Base object for individual refs.
@@ -126,6 +154,16 @@ class Ref(BitbucketCloudBase):
         """Commit hash."""
         return self.get_data("target")["hash"]
 
+    def _get_user(self, author):
+        """User object of a commit author or tagger, None if it isn't linked to a Bitbucket account."""
+        user = (author or {}).get("user")
+        if user is None:
+            return None
+        if user["type"] == "app_user":
+            # If the author is an app user, return an AppUser instance
+            return AppUser(None, user, **self._new_session_args)
+        return User(None, user)
+
 
 class Branch(Ref):
     """
@@ -140,11 +178,8 @@ class Branch(Ref):
 
     @property
     def author(self):
-        """User object of the author."""
-        if self.get_data("author")["type"] == "app_user":
-            # If the author is an app user, return an AppUser instance
-            return AppUser(None, self.get_data("author"), **self._new_session_args)
-        return User(None, self.get_data("author"))
+        """User object of the author of the latest commit, None if the author isn't linked to a Bitbucket account."""
+        return self._get_user(self.get_data("target").get("author"))
 
 
 class Tag(Ref):
@@ -160,5 +195,5 @@ class Tag(Ref):
 
     @property
     def author(self):
-        """User object of the author."""
-        return User(None, self.get_data("tagger"))
+        """User object of the tagger, None if the tagger isn't linked to a Bitbucket account."""
+        return self._get_user(self.get_data("tagger"))
